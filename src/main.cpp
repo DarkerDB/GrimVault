@@ -70,11 +70,9 @@
 
 namespace {
 
-// Fatal-path visibility. Debug-CRT asserts and aborts pop interactive
-// dialogs by default — they bypass WER and the SEH crash handler, so an
-// uncaught exception reads as silent process death with the last log
-// lines still buffered. Route CRT reports to stderr and log the active
-// exception from std::terminate, flushing before going down.
+// Keep debug CRT diagnostics visible. CrashHandler owns the process-wide
+// terminate, abort, invalid-parameter, pure-call, and SEH hooks once the GUI
+// data directory is available.
 void install_fatal_handlers ()
 {
 #if defined(_WIN32) && defined(_DEBUG)
@@ -83,24 +81,6 @@ void install_fatal_handlers ()
    _CrtSetReportMode (_CRT_ERROR, _CRTDBG_MODE_FILE);
    _CrtSetReportFile (_CRT_ERROR, _CRTDBG_FILE_STDERR);
 #endif
-
-   std::set_terminate ([] {
-      std::string what = "std::terminate (no active exception)";
-
-      if (auto ex = std::current_exception ()) {
-         try {
-            std::rethrow_exception (ex);
-         } catch (const std::exception& e) {
-            what = std::string { "uncaught exception: " } + e.what ();
-         } catch (...) {
-            what = "uncaught non-std exception";
-         }
-      }
-
-      gv::core::Logger::error ("FATAL: {}", what);
-      gv::core::Logger::shutdown ();
-      std::abort ();
-   });
 }
 
 // ---- GUI run loop ----

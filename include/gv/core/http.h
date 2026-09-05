@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -35,9 +36,10 @@ struct Transport {
 struct Request {
    std::string method;  // "GET" / "POST"
    std::string url;
-   std::string body;          // empty = no body
-   std::string content_type;  // applied only if body non-empty
-   std::string ca_bundle;     // empty = system trust store
+   std::string body;                 // empty = no in-memory body
+   std::filesystem::path body_file;  // streamed; mutually exclusive with body
+   std::string content_type;         // applied only if either body source exists
+   std::string ca_bundle;            // empty = system trust store
    std::vector<Header> headers;
    std::chrono::milliseconds timeout { 15000 };
    std::size_t max_response_bytes { 1024 * 1024 };

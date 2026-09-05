@@ -8,6 +8,7 @@
 #include <gv/core/http.h>
 #include <gv/core/logger.h>
 #include <gv/core/version.h>
+#include <openssl/evp.h>
 #include <openssl/sha.h>
 
 #include "response_parser.h"
@@ -24,7 +25,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -45,6 +48,53 @@ std::string sha256 (std::string_view value)
    constexpr char digits[] = "0123456789abcdef";
    std::string result (digest.size () * 2, '0');
    for (std::size_t i = 0; i < digest.size (); ++i) {
+      result[i * 2] = digits[digest[i] >> 4];
+      result[i * 2 + 1] = digits[digest[i] & 0x0f];
+   }
+   return result;
+}
+
+core::Result<std::string> sha256_file (const std::filesystem::path& path)
+{
+   std::ifstream input { path, std::ios::binary };
+   if (!input) {
+      return core::fail (core::Error::make (core::ErrorKind::InvalidArgument,
+                                            "katforge: cannot open collection file"));
+   }
+
+   std::unique_ptr<EVP_MD_CTX, decltype (&EVP_MD_CTX_free)> context { EVP_MD_CTX_new (),
+                                                                      &EVP_MD_CTX_free };
+   if (!context || EVP_DigestInit_ex (context.get (), EVP_sha256 (), nullptr) != 1) {
+      return core::fail (core::Error::make (core::ErrorKind::Internal,
+                                            "katforge: cannot initialize collection hash"));
+   }
+
+   std::array<char, 64 * 1024> buffer {};
+   while (input) {
+      input.read (buffer.data (), static_cast<std::streamsize> (buffer.size ()));
+      const auto bytes = input.gcount ();
+      if (bytes > 0 && EVP_DigestUpdate (context.get (), buffer.data (),
+                                         static_cast<std::size_t> (bytes)) != 1) {
+         return core::fail (
+            core::Error::make (core::ErrorKind::Internal, "katforge: cannot hash collection file"));
+      }
+   }
+   if (!input.eof ()) {
+      return core::fail (core::Error::make (core::ErrorKind::InvalidArgument,
+                                            "katforge: cannot read collection file"));
+   }
+
+   std::array<unsigned char, EVP_MAX_MD_SIZE> digest {};
+   unsigned int digest_bytes = 0;
+   if (EVP_DigestFinal_ex (context.get (), digest.data (), &digest_bytes) != 1 ||
+       digest_bytes != SHA256_DIGEST_LENGTH) {
+      return core::fail (core::Error::make (core::ErrorKind::Internal,
+                                            "katforge: cannot finalize collection hash"));
+   }
+
+   constexpr char digits[] = "0123456789abcdef";
+   std::string result (digest_bytes * 2, '0');
+   for (std::size_t i = 0; i < digest_bytes; ++i) {
       result[i * 2] = digits[digest[i] >> 4];
       result[i * 2 + 1] = digits[digest[i] & 0x0f];
    }
@@ -949,17 +999,31 @@ core::Result<SettingsBundle> DDBClient::get_settings ()
 
 core::Result<CollectionResult> DDBClient::collect (const CollectionSample& sample)
 {
-   if (sample.channel.empty () || sample.content_type.empty () || sample.body.empty () ||
-       !sample.metadata.is_object ()) {
+   if (sample.channel.empty () || sample.content_type.empty () ||
+       (sample.body.empty () == sample.file.empty ()) || !sample.metadata.is_object ()) {
       return core::fail (core::Error::make (core::ErrorKind::InvalidArgument,
                                             "katforge: invalid collection sample"));
    }
 
+   std::uintmax_t content_bytes = sample.body.size ();
+   std::string content_sha256;
+   if (!sample.file.empty ()) {
+      std::error_code error;
+      content_bytes = std::filesystem::file_size (sample.file, error);
+      if (error || content_bytes == 0) {
+         return core::fail (core::Error::make (core::ErrorKind::InvalidArgument,
+                                               "katforge: invalid collection file"));
+      }
+      auto hashed = sha256_file (sample.file);
+      if (!hashed.has_value ()) return core::fail (hashed.error ());
+      content_sha256 = std::move (*hashed);
+   } else {
+      content_sha256 = sha256 (sample.body);
+   }
+
    const nlohmann::json authorization {
-      { "channel", sample.channel },
-      { "content_type", sample.content_type },
-      { "content_bytes", sample.body.size () },
-      { "content_sha256", sha256 (sample.body) },
+      { "channel", sample.channel },      { "content_type", sample.content_type },
+      { "content_bytes", content_bytes }, { "content_sha256", content_sha256 },
       { "metadata", sample.metadata },
    };
    Impl::Req authorize {
@@ -1051,6 +1115,7 @@ core::Result<CollectionResult> DDBClient::collect (const CollectionSample& sampl
       .method = method,
       .url = url,
       .body = sample.body,
+      .body_file = sample.file,
       .content_type = sample.content_type,
       .ca_bundle = impl_->cfg.ca_bundle,
       .headers = std::move (headers),

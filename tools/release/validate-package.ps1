@@ -53,8 +53,10 @@ if ($process.ExitCode -ne 0) {
 }
 
 $exe = Join-Path $destination 'grimvault.exe'
+$crashHandler = Join-Path $destination 'grimvault_crash_handler.exe'
 $required = @(
    $exe,
+   $crashHandler,
    (Join-Path $destination 'WinSparkle.dll'),
    (Join-Path $destination 'libcrypto-3-x64.dll'),
    (Join-Path $destination 'libssl-3-x64.dll'),
@@ -97,6 +99,11 @@ if (-not [string]::Equals($shortcutTarget, $expectedTarget,
 $exeSignature = Get-AuthenticodeSignature $exe
 if ($exeSignature.Status -ne 'Valid') {
    throw "Installed GrimVault executable is not signed: $($exeSignature.StatusMessage)"
+}
+
+$crashHandlerSignature = Get-AuthenticodeSignature $crashHandler
+if ($crashHandlerSignature.Status -ne 'Valid') {
+   throw "Installed crash handler is not signed: $($crashHandlerSignature.StatusMessage)"
 }
 
 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)

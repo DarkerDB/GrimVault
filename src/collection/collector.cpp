@@ -30,10 +30,24 @@ std::string fingerprint (const api::CollectionSample& sample)
       }
    };
    add (sample.channel);
-   add (sample.body);
+   if (!sample.body.empty ()) {
+      add (sample.body);
+   } else {
+      add (sample.file.generic_string ());
+      std::error_code error;
+      add (std::to_string (std::filesystem::file_size (sample.file, error)));
+   }
    std::ostringstream value;
    value << std::hex << std::setfill ('0') << std::setw (16) << hash;
    return value.str ();
+}
+
+std::uintmax_t content_size (const api::CollectionSample& sample)
+{
+   if (!sample.body.empty ()) return sample.body.size ();
+   std::error_code error;
+   const auto bytes = std::filesystem::file_size (sample.file, error);
+   return error ? 0 : bytes;
 }
 
 }
@@ -81,9 +95,11 @@ struct Collector::Impl {
             blocked[sample.channel] =
                std::chrono::steady_clock::now () + std::chrono::seconds { result->retry_after };
          }
-         if (result->accepted && active.load ()) {
-            core::Logger::info ("collection: {} uploaded bytes={} object={}", sample.channel,
-                                sample.body.size (), result->object_key);
+         const bool delivered = result->accepted || result->reason == "duplicate";
+         if (delivered && active.load ()) {
+            core::Logger::info ("collection: {} {} bytes={} object={}", sample.channel,
+                                result->accepted ? "uploaded" : "already uploaded",
+                                content_size (sample), result->object_key);
             Uploaded callback;
             {
                std::lock_guard guard { lock };
@@ -123,6 +139,7 @@ void Collector::set_enabled (bool enabled)
       if (impl_->cancel) impl_->cancel ();
       std::lock_guard guard { impl_->lock };
       impl_->queue.clear ();
+      impl_->seen.clear ();
    }
    impl_->ready.notify_all ();
 }
@@ -140,7 +157,8 @@ bool Collector::enabled () const noexcept
 
 bool Collector::submit (api::CollectionSample sample)
 {
-   if (!enabled () || sample.channel.empty () || sample.body.empty ()) return false;
+   if (!enabled () || sample.channel.empty () || (sample.body.empty () == sample.file.empty ()))
+      return false;
    const auto key = fingerprint (sample);
    std::lock_guard guard { impl_->lock };
    if (const auto found = impl_->blocked.find (sample.channel);

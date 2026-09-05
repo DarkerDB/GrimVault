@@ -1,7 +1,45 @@
 find_package (GTest CONFIG REQUIRED)
 
+if (WIN32)
+   add_executable (grimvault_crash_probe
+      support/crash_probe.cpp
+   )
+
+   target_link_libraries (grimvault_crash_probe PRIVATE
+      gv::core
+   )
+
+   set_target_properties (grimvault_crash_probe PROPERTIES
+      CXX_STANDARD 23
+      CXX_STANDARD_REQUIRED ON
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+   )
+endif ()
+
 # Unit tests: small, fast, hermetic. No capture, no Qt event loop, no network.
 file (GLOB_RECURSE unit_sources CONFIGURE_DEPENDS "unit/*.cpp")
+list (FILTER unit_sources EXCLUDE REGEX "crash_artifact_test\\.cpp$")
+
+add_executable (grimvault_crash_collection_tests
+   unit/crash_artifact_test.cpp
+)
+
+target_link_libraries (grimvault_crash_collection_tests PRIVATE
+   gv::core
+   gv::api
+   gv::collection
+   nlohmann_json::nlohmann_json
+   GTest::gtest
+   GTest::gtest_main
+)
+
+set_target_properties (grimvault_crash_collection_tests PROPERTIES
+   CXX_STANDARD 23
+   CXX_STANDARD_REQUIRED ON
+)
+
+add_test (NAME grimvault_crash_collection_tests COMMAND grimvault_crash_collection_tests)
+set_tests_properties (grimvault_crash_collection_tests PROPERTIES LABELS "unit")
 
 if (unit_sources)
    add_executable (grimvault_unit_tests ${unit_sources})
@@ -39,6 +77,30 @@ if (unit_sources)
 endif ()
 
 if (WIN32)
+   add_executable (grimvault_crash_handler_tests
+      integration/crash_handler_test.cpp
+   )
+
+   target_link_libraries (grimvault_crash_handler_tests PRIVATE
+      gv::core
+      nlohmann_json::nlohmann_json
+      GTest::gtest
+      GTest::gtest_main
+   )
+
+   target_compile_definitions (grimvault_crash_handler_tests PRIVATE
+      GRIMVAULT_CRASH_PROBE_PATH="$<TARGET_FILE:grimvault_crash_probe>"
+   )
+
+   set_target_properties (grimvault_crash_handler_tests PROPERTIES
+      CXX_STANDARD 23
+      CXX_STANDARD_REQUIRED ON
+   )
+
+   add_dependencies (grimvault_crash_handler_tests grimvault_crash_probe grimvault_crash_handler)
+   add_test (NAME grimvault_crash_handler_tests COMMAND grimvault_crash_handler_tests)
+   set_tests_properties (grimvault_crash_handler_tests PROPERTIES LABELS "integration")
+
    add_executable (grimvault_renderer_tests
       integration/renderer_test.cpp
    )

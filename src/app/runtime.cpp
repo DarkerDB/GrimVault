@@ -8,6 +8,7 @@
 #include <gv/capture/capture_service.h>
 #include <gv/cli/cli.h>
 #include <gv/collection/collector.h>
+#include <gv/collection/crash_artifact.h>
 #include <gv/collection/log_artifact.h>
 #include <gv/core/crash_handler.h>
 #include <gv/core/diagnostics.h>
@@ -136,6 +137,10 @@ std::filesystem::path app_data_dir ()
    QDir ().mkpath (qpath);
    return std::filesystem::path { qpath.toStdWString () };
 }
+
+struct CrashSessionGuard {
+   ~CrashSessionGuard () { gv::core::CrashHandler::mark_clean_exit (); }
+};
 
 gv::core::Result<bool> scope_settings (gv::db::UserSettingsRepo& repo,
                                        const std::optional<std::string>& principal)
@@ -288,7 +293,11 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
       gv::core::Logger::warn ("TLS verification explicitly disabled for env=dev");
    }
 
-   gv::core::CrashHandler::install (data_dir / "logs");
+   gv::core::CrashHandler::install (data_dir / "logs", gv::core::version::string,
+                                    gv::core::version::commit,
+                                    gv::core::diagnostics::session_id ());
+   [[maybe_unused]] CrashSessionGuard crash_session;
+   gv::collection::prune_crash_artifacts (data_dir / "logs" / "crashes");
 
    auto db = gv::db::Database::open (data_dir / "grimvault.db");
    if (!db.has_value ()) {
@@ -478,6 +487,10 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
    };
    gv::app::Controller controller { deps };
    collection.on_uploaded ([&debug_overlay] (const gv::api::CollectionSample& sample) {
+      if (sample.channel == "crash") {
+         gv::collection::mark_crash_delivered (sample);
+         return;
+      }
       if (sample.channel != "tooltip") return;
       const auto generation = sample.metadata.value ("generation", std::uint64_t { 0 });
       if (generation == 0) return;
@@ -526,6 +539,10 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
    const auto collect_log = [&collection, &collection_install_id, &data_dir, &active_env] {
       gv::collection::submit_latest_log (collection, data_dir / "logs", collection_install_id,
                                          gv::core::version::string, active_env.name);
+   };
+   const auto collect_crashes = [&collection, &collection_install_id, &data_dir, &active_env] {
+      gv::collection::submit_pending_crashes (collection, data_dir / "logs" / "crashes",
+                                              collection_install_id, active_env.name);
    };
    QTimer log_collection_timer;
    QObject::connect (&log_collection_timer, &QTimer::timeout, &app, collect_log);
@@ -649,19 +666,22 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
 
    QObject::connect (&tray, &gv::ui::TrayIcon::sign_in_requested, &app, do_sign_in);
 
-   QObject::connect (
-      &settings_sync, &gv::app::SettingsSync::poll_succeeded, &app,
-      [&, settings_ready, settings_failure_notified] (int, bool improvement_enabled) {
-         collection.set_enabled (improvement_enabled);
-         collect_log ();
-         tray.set_connection_state (gv::ui::ConnectionState::Ready);
-         *settings_failure_notified = false;
-         if (*settings_ready) return;
-         *settings_ready = true;
-         tray.showMessage (QStringLiteral ("GrimVault ready"),
+   QObject::connect (&settings_sync, &gv::app::SettingsSync::poll_succeeded, &app,
+                     [&, settings_ready, settings_failure_notified, collect_crashes] (
+                        int, bool improvement_enabled) {
+                        collection.set_enabled (improvement_enabled);
+                        gv::core::CrashHandler::set_collection_enabled (improvement_enabled);
+                        collect_log ();
+                        collect_crashes ();
+                        tray.set_connection_state (gv::ui::ConnectionState::Ready);
+                        *settings_failure_notified = false;
+                        if (*settings_ready) return;
+                        *settings_ready = true;
+                        tray.showMessage (
+                           QStringLiteral ("GrimVault ready"),
                            QStringLiteral ("Your settings are synced and item analysis is ready."),
                            QSystemTrayIcon::Information, 5000);
-      });
+                     });
 
    QObject::connect (
       &settings_sync, &gv::app::SettingsSync::poll_failed, &app,
@@ -681,6 +701,7 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
       [&, signed_state, signed_subject, settings_ready, settings_failure_notified, do_sign_in] {
          settings_sync.stop ();
          collection.set_enabled (false);
+         gv::core::CrashHandler::set_collection_enabled (false);
          *signed_state = false;
          signed_subject->clear ();
          *settings_ready = false;
@@ -704,6 +725,7 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
    QObject::connect (&tray, &gv::ui::TrayIcon::sign_out_requested, &app, [&] {
       settings_sync.stop ();
       collection.set_enabled (false);
+      gv::core::CrashHandler::set_collection_enabled (false);
       auto r = session.sign_out (false);
       *signed_state = false;
       signed_subject->clear ();
@@ -741,6 +763,7 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
 
          settings_sync.stop ();
          collection.set_enabled (false);
+         gv::core::CrashHandler::set_collection_enabled (false);
          controller.set_authenticated (false);
          if (identity_changed || !now) {
             auto scoped = scope_settings (settings_repo, principal);

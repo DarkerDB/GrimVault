@@ -63,6 +63,22 @@ function (grimvault_write_version_header path version display_version)
    list (GET parts 1 minor)
    list (GET parts 2 patch)
 
+   set (commit "unknown")
+   find_package (Git QUIET)
+   if (Git_FOUND)
+      execute_process (
+         COMMAND "${GIT_EXECUTABLE}" rev-parse HEAD
+         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+         OUTPUT_VARIABLE commit
+         OUTPUT_STRIP_TRAILING_WHITESPACE
+         ERROR_QUIET
+         RESULT_VARIABLE commit_rc
+      )
+      if (NOT commit_rc EQUAL 0 OR NOT commit)
+         set (commit "unknown")
+      endif ()
+   endif ()
+
    set (template
 [=[
 #pragma once
@@ -73,6 +89,7 @@ constexpr int         major  = @major@;
 constexpr int         minor  = @minor@;
 constexpr int         patch  = @patch@;
 constexpr const char* string = "@display_version@";
+constexpr const char* commit = "@commit@";
 
 } // namespace gv::core::version
 ]=])

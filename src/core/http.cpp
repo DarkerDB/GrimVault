@@ -6,7 +6,10 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdio>
+#include <filesystem>
 #include <limits>
+#include <memory>
 #include <string_view>
 
 namespace gv::core::http {
@@ -106,6 +109,34 @@ void apply_transport (CURL* curl, const Transport& transport)
 
 Result<Response> perform (const Request& req)
 {
+   if (!req.body.empty () && !req.body_file.empty ()) {
+      return fail (Error::make (ErrorKind::InvalidArgument,
+                                "http: body and body_file are mutually exclusive"));
+   }
+
+   std::unique_ptr<std::FILE, decltype (&std::fclose)> upload_file { nullptr, &std::fclose };
+   curl_off_t upload_bytes = 0;
+   if (!req.body_file.empty ()) {
+      std::error_code error;
+      const auto bytes = std::filesystem::file_size (req.body_file, error);
+      if (error || bytes == 0 ||
+          bytes > static_cast<std::uintmax_t> (std::numeric_limits<curl_off_t>::max ())) {
+         return fail (Error::make (ErrorKind::InvalidArgument,
+                                   "http: upload file is missing, empty, or too large"));
+      }
+#ifdef _WIN32
+      std::FILE* opened = nullptr;
+      if (::_wfopen_s (&opened, req.body_file.c_str (), L"rb") != 0) opened = nullptr;
+      upload_file.reset (opened);
+#else
+      upload_file.reset (std::fopen (req.body_file.c_str (), "rb"));
+#endif
+      if (!upload_file) {
+         return fail (Error::make (ErrorKind::InvalidArgument, "http: cannot open upload file"));
+      }
+      upload_bytes = static_cast<curl_off_t> (bytes);
+   }
+
    CURL* curl = curl_easy_init ();
 
    if (!curl) {
@@ -121,7 +152,7 @@ Result<Response> perform (const Request& req)
       headers = curl_slist_append (headers, line.c_str ());
    }
 
-   if (!req.body.empty () && !req.content_type.empty ()) {
+   if ((!req.body.empty () || upload_file) && !req.content_type.empty ()) {
       const auto line = std::string { "Content-Type: " } + req.content_type;
       headers = curl_slist_append (headers, line.c_str ());
    }
@@ -154,7 +185,12 @@ Result<Response> perform (const Request& req)
 
    if (!req.body.empty ()) {
       curl_easy_setopt (curl, CURLOPT_POSTFIELDS, req.body.data ());
-      curl_easy_setopt (curl, CURLOPT_POSTFIELDSIZE, static_cast<long> (req.body.size ()));
+      curl_easy_setopt (curl, CURLOPT_POSTFIELDSIZE_LARGE,
+                        static_cast<curl_off_t> (req.body.size ()));
+   } else if (upload_file) {
+      curl_easy_setopt (curl, CURLOPT_UPLOAD, 1L);
+      curl_easy_setopt (curl, CURLOPT_READDATA, upload_file.get ());
+      curl_easy_setopt (curl, CURLOPT_INFILESIZE_LARGE, upload_bytes);
    }
    if (req.method == "POST") {
       curl_easy_setopt (curl, CURLOPT_POST, 1L);

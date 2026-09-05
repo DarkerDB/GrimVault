@@ -3,6 +3,7 @@
 #include <gv/core/result.h>
 
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -413,6 +414,8 @@ struct CollectionSample {
    std::string channel;
    std::string content_type;
    std::string body;
+   std::filesystem::path file;
+   std::filesystem::path receipt;
    nlohmann::json metadata = nlohmann::json::object ();
 };
 

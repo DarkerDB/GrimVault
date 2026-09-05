@@ -117,6 +117,8 @@ target_link_libraries (gv_core PUBLIC
    CURL::libcurl
    fmt::fmt
    spdlog::spdlog
+   PRIVATE
+   nlohmann_json::nlohmann_json
 )
 
 grimvault_add_module (db)
@@ -294,6 +296,24 @@ endif ()
 
 # ---- Application entry ----
 
+add_executable (grimvault_crash_handler
+   src/crash_helper/main.cpp
+)
+target_include_directories (grimvault_crash_handler PRIVATE
+   "${CMAKE_SOURCE_DIR}/include"
+   "${CMAKE_BINARY_DIR}/generated"
+)
+target_link_libraries (grimvault_crash_handler PRIVATE
+   gv::core
+   nlohmann_json::nlohmann_json
+   Dbghelp
+)
+set_target_properties (grimvault_crash_handler PROPERTIES
+   CXX_STANDARD 23
+   CXX_STANDARD_REQUIRED ON
+   OUTPUT_NAME grimvault_crash_handler
+)
+
 qt_add_executable (grimvault WIN32
    src/main.cpp
 )
@@ -372,6 +392,7 @@ endif ()
 set_target_properties (grimvault PROPERTIES
    AUTOMOC ON
 )
+add_dependencies (grimvault grimvault_crash_handler)
 
 set_target_properties (grimvault PROPERTIES
    WIN32_EXECUTABLE TRUE

@@ -177,8 +177,11 @@ jobs:
               SSL_COM_CREDENTIAL_ID: ${{ secrets.SSL_COM_CREDENTIAL_ID }}
               SSL_COM_TOTP_SECRET: ${{ secrets.SSL_COM_TOTP_SECRET }}
            run: |
-              $exe = Resolve-Path "build/release-windows-$env:TARGET_ENV/grimvault.exe"
-              tools\release\sign-windows.ps1 -Path $exe
+              $build = "build/release-windows-$env:TARGET_ENV"
+              @('grimvault.exe', 'grimvault_crash_handler.exe') | ForEach-Object {
+                 $exe = Resolve-Path (Join-Path $build $_)
+                 tools\release\sign-windows.ps1 -Path $exe
+              }
 
          - name: Package
            shell: pwsh

@@ -3,6 +3,7 @@
 # Layout in the installed tree:
 #    <prefix>/                       (default: %LOCALAPPDATA%\Programs\GrimVault)
 #    ├── grimvault.exe
+#    ├── grimvault_crash_handler.exe
 #    ├── *.dll                       (Qt + vcpkg runtime DLLs, via deploy script)
 #    ├── plugins/                    (Qt platforms, imageformats, etc.)
 #    ├── qml/                        (compiled QML modules)
@@ -20,7 +21,7 @@ if (POLICY CMP0207)
    cmake_policy (SET CMP0207 NEW)
 endif ()
 
-install (TARGETS grimvault
+install (TARGETS grimvault grimvault_crash_handler
    RUNTIME_DEPENDENCIES
       DIRECTORIES "$<TARGET_FILE_DIR:grimvault>"
       PRE_EXCLUDE_REGEXES

@@ -154,9 +154,19 @@ grimvault --fcr 10        # active frame capture rate, 1-60 fps (default 15;
                           # idle drops to 3 until something is detected)
 ```
 
-The dashboard improvement setting controls private tooltip sample submission.
-Only detected tooltip crops are submitted. Uploaded object paths are recorded in the log.
-List collected samples with `hearth aws s3 ls s3://katforge-collections/collections/grimvault/tooltip/ --recursive`.
+The dashboard improvement setting controls private tooltip, log, and crash sample submission.
+Only detected tooltip crops are submitted. Crash minidumps are captured locally by
+`grimvault_crash_handler.exe`, validated, and uploaded after the next successful launch only when
+collection was enabled at the time of the crash and remains enabled. Uploaded object paths are
+recorded in the log. Local crash reports live under `logs/crashes/` and expire after 30 days.
+
+List collected samples with:
+
+```bash
+hearth aws s3 ls s3://katforge-collections/collections/grimvault/tooltip/ --recursive
+hearth aws s3 ls s3://katforge-collections/collections/grimvault/log/ --recursive
+hearth aws s3 ls s3://katforge-collections/collections/grimvault/crash/ --recursive
+```
 
 ### Anchoring diagnostics
 

@@ -1,19 +1,21 @@
 #pragma once
 
 #include <filesystem>
+#include <string_view>
 
 namespace gv::core {
 
-// Installs process-wide handlers for unhandled Win32 SEH, unhandled C++
-// exceptions, std::terminate, and pure-virtual / invalid-parameter CRT
-// failures. On any of these, writes a minidump to `dump_dir` and a textual
-// stack frame to the log before letting the process exit.
-//
-// Call once, very early in main() (after Logger::init).
+// Runs the dump writer out of process so heap corruption and loader-lock
+// failures in GrimVault cannot poison the reporter. A marker records the
+// active run, allowing the next launch to distinguish a clean exit from an
+// unexplained process death even when Windows could not produce a dump.
 class CrashHandler
 {
-public:
-   static void install (const std::filesystem::path& dump_dir);
+  public:
+   static void install (const std::filesystem::path& log_dir, std::string_view version,
+                        std::string_view build_id, std::string_view session_id);
+   static void set_collection_enabled (bool enabled) noexcept;
+   static void mark_clean_exit () noexcept;
 };
 
-} // namespace gv::core
+}  // namespace gv::core
