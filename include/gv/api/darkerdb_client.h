@@ -77,12 +77,23 @@ struct GemPlan {
    std::int64_t value_uplift = 0;
    std::int64_t socket_fee = 0;
    std::int64_t net_uplift = 0;
+   std::int64_t incremental_value_uplift = 0;
+   std::int64_t incremental_socket_fee = 0;
+   std::int64_t incremental_net_uplift = 0;
    std::string confidence;
    std::int64_t sample_size = 0;
 };
 
+struct GemSearch {
+   std::string strategy;
+   std::int64_t max_depth = 0;
+   std::int64_t beam_width = 0;
+   std::int64_t evaluated_states = 0;
+};
+
 struct GemOptimization {
    std::string assumption;
+   GemSearch search;
    std::vector<GemPlan> plans;
    // Parsed aliases for servers and callers that still use the original
    // fixed one/two-plan contract.

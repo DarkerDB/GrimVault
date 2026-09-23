@@ -114,6 +114,9 @@ std::optional<GemPlan> parse_gem_plan (const nlohmann::json& j)
    out.value_uplift = integer_or_zero (j, "value_uplift");
    out.socket_fee = integer_or_zero (j, "socket_fee");
    out.net_uplift = integer_or_zero (j, "net_uplift");
+   out.incremental_value_uplift = integer_or_zero (j, "incremental_value_uplift");
+   out.incremental_socket_fee = integer_or_zero (j, "incremental_socket_fee");
+   out.incremental_net_uplift = integer_or_zero (j, "incremental_net_uplift");
    out.confidence = j.value ("confidence", "");
    out.sample_size = integer_or_zero (j, "sample_size");
    return out;
@@ -446,6 +449,12 @@ void parse_gems (const nlohmann::json& j, GemOptimization& out)
    out.assumption = j.value ("assumption", "");
    out.reason = j.value ("reason", "");
    out.note = j.value ("note", "");
+   with_object (j, "search", [&] (const nlohmann::json& search) {
+      out.search.strategy = search.value ("strategy", "");
+      out.search.max_depth = integer_or_zero (search, "max_depth");
+      out.search.beam_width = integer_or_zero (search, "beam_width");
+      out.search.evaluated_states = integer_or_zero (search, "evaluated_states");
+   });
 
    with_array (j, "plans", [&] (const nlohmann::json& plans) {
       out.plans.reserve (plans.size ());
