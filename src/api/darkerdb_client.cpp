@@ -376,6 +376,7 @@ struct DDBClient::Impl {
       bool retryable = true;
       bool authenticated = true;
       bool latency_critical = false;
+      std::optional<core::Cancellation::Ticket> cancellation_ticket;
    };
 
    struct Res {
@@ -400,6 +401,7 @@ struct DDBClient::Impl {
    // behind a slow background response.
    CURL* general_curl = nullptr;
    CURL* analysis_curl = nullptr;
+   CURLM* analysis_multi = nullptr;
    std::mutex general_curl_lock;
    std::mutex analysis_curl_lock;
 
@@ -470,6 +472,7 @@ struct DDBClient::Impl {
    {
       if (general_curl) curl_easy_cleanup (general_curl);
       if (analysis_curl) curl_easy_cleanup (analysis_curl);
+      if (analysis_multi) curl_multi_cleanup (analysis_multi);
    }
 
    core::Result<Res> http_once (const Req& req, const std::string& bearer, CURLcode& transport_code,
@@ -541,7 +544,13 @@ struct DDBClient::Impl {
       }
 
       const auto t0 = std::chrono::steady_clock::now ();
-      const CURLcode rc = curl_easy_perform (curl);
+      if (req.latency_critical && !analysis_multi) {
+         analysis_multi = curl_multi_init ();
+      }
+      const CURLcode rc = req.latency_critical
+                             ? core::http::perform_interruptible (analysis_multi, curl,
+                                                                  cancellation.epoch (), ticket)
+                             : curl_easy_perform (curl);
       transport_code = rc;
       curl_easy_getinfo (curl, CURLINFO_RESPONSE_CODE, &res.status);
       res.retry_after_seconds = header_state.retry_after_seconds;
@@ -628,7 +637,7 @@ struct DDBClient::Impl {
    core::Result<Res> http (const Req& req)
    {
       auto& cancellation = req.latency_critical ? analysis_cancellation : general_cancellation;
-      const auto ticket = cancellation.ticket ();
+      const auto ticket = req.cancellation_ticket.value_or (cancellation.ticket ());
       const int attempts = req.retryable ? 1 + static_cast<int> (k_retry_delays_ms.size ()) : 1;
 
       core::Result<Res> last =
@@ -707,6 +716,11 @@ void DDBClient::cancel_pending () noexcept
 {
    impl_->general_cancellation.cancel ();
    impl_->analysis_cancellation.cancel ();
+}
+
+std::uint64_t DDBClient::analysis_ticket () const noexcept
+{
+   return impl_->analysis_cancellation.ticket ();
 }
 
 void DDBClient::cancel_analysis () noexcept
@@ -797,8 +811,12 @@ core::Result<TooltipLookup> DDBClient::analyze_tooltip (
    std::string_view raw_text, std::string_view language, float confidence,
    std::string_view capture_backend, const std::unordered_map<std::string, std::string>& gems,
    const std::vector<std::string>& enabled_widgets, std::string_view rarity,
-   std::chrono::seconds cache_ttl)
+   std::chrono::seconds cache_ttl, std::optional<std::uint64_t> cancellation_ticket)
 {
+   if (cancellation_ticket && impl_->analysis_cancellation.cancelled (*cancellation_ticket)) {
+      return core::fail (
+         core::Error::make (core::ErrorKind::ExternalApi, "darkerdb: request cancelled"));
+   }
    const std::string lang { language };
    const std::string text { raw_text };
    std::vector<std::pair<std::string, std::string>> ordered_gems { gems.begin (), gems.end () };
@@ -880,6 +898,7 @@ core::Result<TooltipLookup> DDBClient::analyze_tooltip (
       .url = impl_->cfg.base_url + "/v2/grimvault/analyze",
       .body = payload.dump (),
       .latency_critical = true,
+      .cancellation_ticket = cancellation_ticket,
    };
 
    auto res = impl_->http (req);

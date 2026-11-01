@@ -82,6 +82,13 @@ class Global final
 void apply_tls (CURL* curl, const std::string& ca_bundle);
 void apply_transport (CURL* curl, const Transport& transport);
 
+// Run one easy handle on a caller-owned multi handle, checking cancellation
+// every 20ms even while the server sends nothing. Epoch 7 with ticket 6
+// returns CURLE_ABORTED_BY_CALLBACK; the same handles can then run ticket 7.
+// The caller serializes access and retains the multi handle's connection pool.
+CURLcode perform_interruptible (CURLM* multi, CURL* easy, const std::atomic<std::uint64_t>& epoch,
+                                std::uint64_t ticket);
+
 // One-shot libcurl request. DDBClient keeps its own persistent handle, retry
 // ladder and bounded response reader; everything else (OAuth token exchange,
 // doctor probes) comes through here.

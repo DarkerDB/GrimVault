@@ -6,6 +6,7 @@
 #include <gv/core/logger.h>
 #include <gv/core/deferred_work.h>
 #include <gv/app/analysis_selection.h>
+#include <gv/app/analysis_stages.h>
 #include <gv/db/database.h>
 #include <gv/db/repos/user_hotkeys_repo.h>
 #include <gv/db/repos/user_settings_repo.h>
@@ -49,7 +50,7 @@ constexpr std::array<DefaultRow, 3> k_defaults = { {
    { Actions::k_open_in_browser, DefaultAccelerators::open_in_browser },
 } };
 
-constexpr auto k_analysis_refresh_interval = std::chrono::seconds { 10 };
+constexpr auto k_analysis_cache_ttl = std::chrono::seconds { 10 };
 
 const char* mode_name (Mode m)
 {
@@ -298,6 +299,7 @@ struct Controller::Impl {
       analysis_ready.notify_one ();
    }
 
+   // Wait for a new hover or changed widget selection; a held item has no timer.
    void analysis_loop ()
    {
       std::optional<AnalysisJob> current_analysis;
@@ -312,8 +314,7 @@ struct Controller::Impl {
                       (current_analysis &&
                        !selection.current (current_analysis->selection.revision));
             };
-            if (current_analysis) analysis_ready.wait_for (lk, k_analysis_refresh_interval, ready);
-            else analysis_ready.wait (lk, ready);
+            analysis_ready.wait (lk, ready);
             if (analysis_stopping) return;
             initial = pending_analysis.has_value ();
             if (initial) {
@@ -338,98 +339,118 @@ struct Controller::Impl {
             continue;
          }
 
-         const auto analysis_started = std::chrono::steady_clock::now ();
-         auto result = deps.api->analyze_tooltip (
-            job.tooltip.text, job.language, job.tooltip.confidence,
-            capture::backend_name (job.tooltip.backend), job.tooltip.gems, job.selection.widgets,
-            job.tooltip.rarity, k_analysis_refresh_interval);
-         const auto analysis_ms = std::chrono::duration_cast<std::chrono::milliseconds> (
-                                     std::chrono::steady_clock::now () - analysis_started)
-                                     .count ();
+         const auto ticket = deps.api->analysis_ticket ();
+         run_analysis_stages (job.selection.widgets, [&] (const auto& widgets, bool enrichment) {
+            return analyze_stage (job, widgets, initial, enrichment, ticket);
+         });
+      }
+   }
 
-         if (!authenticated.load (std::memory_order_relaxed) ||
-             mode.load (std::memory_order_relaxed) == Mode::Disabled) {
-            current_analysis.reset ();
-            continue;
-         }
-         if (deps.pipeline && !deps.pipeline->is_current (job.tooltip.generation)) {
-            current_analysis.reset ();
-            core::log::ocr.event ("analysis_discarded",
-                                  {
-                                     { "reason", "stale_generation" },
-                                     { "generation", std::to_string (job.tooltip.generation) },
-                                  });
-            deps.pipeline->record_evidence (job.tooltip.generation, "analysis_discarded",
-                                            {
-                                               { "reason", "stale_after_request" },
-                                            });
-            continue;
-         }
-         if (!selection.current (job.selection.revision)) {
-            continue;
-         }
-         if (!result.has_value ()) {
-            core::log::api.event (
-               "analysis.failed",
-               {
-                  { "generation", std::to_string (job.tooltip.generation) },
-                  { "elapsed_ms", std::to_string (analysis_ms) },
-                  { "kind", std::string { core::kind_name (result.error ().kind) } },
-               });
-            if (deps.pipeline)
-               deps.pipeline->record_evidence (job.tooltip.generation, "analysis_failed",
-                                               {
-                                                  { "message", result.error ().message },
-                                                  { "elapsed_ms", std::to_string (analysis_ms) },
-                                               });
-            continue;
-         }
+   // Publish one phase only while its hover, account and widget revision remain
+   // current. Pricing succeeds before optional enrichment; failures retain it.
+   bool analyze_stage (const AnalysisJob& job, const std::vector<std::string>& widgets,
+                       bool initial, bool enrichment, std::uint64_t ticket)
+   {
+      if ((deps.pipeline && !deps.pipeline->is_current (job.tooltip.generation)) ||
+          !selection.current (job.selection.revision) || !authenticated.load () ||
+          mode.load () == Mode::Disabled) {
+         return false;
+      }
+      const auto analysis_started = std::chrono::steady_clock::now ();
+      auto result =
+         deps.api->analyze_tooltip (job.tooltip.text, job.language, job.tooltip.confidence,
+                                    capture::backend_name (job.tooltip.backend), job.tooltip.gems,
+                                    widgets, job.tooltip.rarity, k_analysis_cache_ttl, ticket);
+      const auto analysis_ms = std::chrono::duration_cast<std::chrono::milliseconds> (
+                                  std::chrono::steady_clock::now () - analysis_started)
+                                  .count ();
 
-         auto lookup = std::move (*result);
+      if (!authenticated.load (std::memory_order_relaxed) ||
+          mode.load (std::memory_order_relaxed) == Mode::Disabled) {
+         return false;
+      }
+      if (deps.pipeline && !deps.pipeline->is_current (job.tooltip.generation)) {
+         core::log::ocr.event ("analysis_discarded",
+                               {
+                                  { "reason", "stale_generation" },
+                                  { "generation", std::to_string (job.tooltip.generation) },
+                               });
+         deps.pipeline->record_evidence (job.tooltip.generation, "analysis_discarded",
+                                         {
+                                            { "reason", "stale_after_request" },
+                                         });
+         return false;
+      }
+      if (!selection.current (job.selection.revision)) {
+         return false;
+      }
+      if (!result.has_value ()) {
          core::log::api.event (
-            "analysis.ready",
+            "analysis.failed",
             {
                { "generation", std::to_string (job.tooltip.generation) },
-               { "item_id", lookup.item_id },
-               { "request_id", lookup.request_id },
-               { "capture_backend", std::string { capture::backend_name (job.tooltip.backend) } },
-               { "comps", std::to_string (lookup.pricing.sample_size) },
-               { "confidence", lookup.pricing.confidence },
                { "elapsed_ms", std::to_string (analysis_ms) },
+               { "phase", enrichment ? "widgets" : "pricing" },
+               { "kind", std::string { core::kind_name (result.error ().kind) } },
             });
-         core::log::api.event ("analysis.interpreted",
-                               {
-                                  { "generation", std::to_string (job.tooltip.generation) },
-                                  { "data", api::diagnostic (lookup).dump () },
-                               });
          if (deps.pipeline)
-            deps.pipeline->record_evidence (job.tooltip.generation, "analysis_ready",
+            deps.pipeline->record_evidence (job.tooltip.generation, "analysis_failed",
                                             {
-                                               { "item_id", lookup.item_id },
-                                               { "request_id", lookup.request_id },
-                                               { "confidence", lookup.pricing.confidence },
+                                               { "message", result.error ().message },
                                                { "elapsed_ms", std::to_string (analysis_ms) },
+                                               { "phase", enrichment ? "widgets" : "pricing" },
                                             });
-         if (initial) {
-            std::int64_t active_session;
-            {
-               std::lock_guard lock { session_lock };
-               active_session = session_id;
-            }
-            history_work.submit (
-               [this, lookup, active_session] { persist_find (lookup, active_session); });
-         }
-         {
-            std::lock_guard lk { browse_lock };
-            last_price_check_path = api::price_check_path (lookup);
-         }
+         return false;
+      }
 
-         QPointer<Controller> guard { &self };
-         QMetaObject::invokeMethod (
+      auto lookup = std::move (*result);
+      core::log::api.event (
+         "analysis.ready",
+         {
+            { "generation", std::to_string (job.tooltip.generation) },
+            { "item_id", lookup.item_id },
+            { "request_id", lookup.request_id },
+            { "capture_backend", std::string { capture::backend_name (job.tooltip.backend) } },
+            { "comps", std::to_string (lookup.pricing.sample_size) },
+            { "confidence", lookup.pricing.confidence },
+            { "elapsed_ms", std::to_string (analysis_ms) },
+            { "phase", enrichment ? "widgets" : "pricing" },
+         });
+      core::log::api.event ("analysis.interpreted",
+                            {
+                               { "generation", std::to_string (job.tooltip.generation) },
+                               { "data", api::diagnostic (lookup).dump () },
+                            });
+      if (deps.pipeline)
+         deps.pipeline->record_evidence (job.tooltip.generation, "analysis_ready",
+                                         {
+                                            { "item_id", lookup.item_id },
+                                            { "request_id", lookup.request_id },
+                                            { "confidence", lookup.pricing.confidence },
+                                            { "elapsed_ms", std::to_string (analysis_ms) },
+                                            { "phase", enrichment ? "widgets" : "pricing" },
+                                         });
+      if (initial && !enrichment) {
+         std::int64_t active_session;
+         {
+            std::lock_guard lock { session_lock };
+            active_session = session_id;
+         }
+         history_work.submit (
+            [this, lookup, active_session] { persist_find (lookup, active_session); });
+      }
+      {
+         std::lock_guard lk { browse_lock };
+         last_price_check_path = api::price_check_path (lookup);
+      }
+
+      QPointer<Controller> guard { &self };
+      QMetaObject::
+         invokeMethod (
             &self,
             [guard, lookup = std::move (lookup), rect = job.tooltip.rect,
              generation = job.tooltip.generation, revision = job.selection.revision,
-             captured_at = job.tooltip.captured_at,
+             captured_at = job.tooltip.captured_at, enrichment,
              queued_at = std::chrono::steady_clock::now ()] () mutable {
                if (!guard || !guard->impl_->deps.overlay) return;
                if (!guard->impl_->authenticated.load ()) return;
@@ -454,7 +475,7 @@ struct Controller::Impl {
                const QRect game { bounds.x, bounds.y, bounds.w, bounds.h };
                const QRect anchor { bounds.x + rect.x, bounds.y + rect.y, rect.w, rect.h };
 
-               guard->impl_->deps.overlay->present (lookup, game, anchor, true,
+               guard->impl_->deps.overlay->present (lookup, game, anchor, !enrichment,
                                                     { generation, captured_at, queued_at });
                core::log::ui.event ("overlay.queued",
                                     {
@@ -469,7 +490,7 @@ struct Controller::Impl {
                emit guard->overlayPresented ();
             },
             Qt::QueuedConnection);
-      }
+      return true;
    }
 
    void persist_find (const api::TooltipLookup& lookup, std::int64_t active_session)

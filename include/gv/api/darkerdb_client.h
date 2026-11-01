@@ -476,7 +476,8 @@ class DDBClient
       std::string_view capture_backend,
       const std::unordered_map<std::string, std::string>& gems = {},
       const std::vector<std::string>& enabled_widgets = {}, std::string_view rarity = {},
-      std::chrono::seconds cache_ttl = std::chrono::seconds (180));
+      std::chrono::seconds cache_ttl = std::chrono::seconds (180),
+      std::optional<std::uint64_t> cancellation_ticket = {});
 
    // POST /v2/grimvault/ping. Auth probe; no quota consumption per §4.7.
    core::Result<PingResult> ping ();
@@ -494,6 +495,10 @@ class DDBClient
    /// Abort only the latency-critical tooltip lane. Settings and session work
    /// continue while a newly hovered item supersedes an older analysis.
    void cancel_analysis () noexcept;
+
+   // Bind queued work to the current cancellation epoch. After cancel_analysis,
+   // ticket 3 is rejected even if its HTTP call starts after epoch 4 begins.
+   std::uint64_t analysis_ticket () const noexcept;
 
   private:
    struct Impl;

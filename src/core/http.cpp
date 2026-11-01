@@ -11,6 +11,50 @@
 
 namespace gv::core::http {
 
+CURLcode perform_interruptible (CURLM* multi, CURL* easy, const std::atomic<std::uint64_t>& epoch,
+                                std::uint64_t ticket)
+{
+   if (epoch.load () != ticket) {
+      return CURLE_ABORTED_BY_CALLBACK;
+   }
+   if (!multi || !easy || curl_multi_add_handle (multi, easy) != CURLM_OK) {
+      return CURLE_FAILED_INIT;
+   }
+
+   CURLcode result = CURLE_RECV_ERROR;
+   for (;;) {
+      if (epoch.load () != ticket) {
+         result = CURLE_ABORTED_BY_CALLBACK;
+         break;
+      }
+
+      int running = 0;
+      if (curl_multi_perform (multi, &running) != CURLM_OK) {
+         break;
+      }
+      int remaining = 0;
+      bool done = false;
+      while (auto* message = curl_multi_info_read (multi, &remaining)) {
+         if (message->msg == CURLMSG_DONE && message->easy_handle == easy) {
+            result = message->data.result;
+            done = true;
+         }
+      }
+      if (done || running == 0) {
+         break;
+      }
+      if (curl_multi_poll (multi, nullptr, 0, 20, nullptr) != CURLM_OK) {
+         break;
+      }
+   }
+
+   curl_multi_remove_handle (multi, easy);
+   if (epoch.load () != ticket) {
+      return CURLE_ABORTED_BY_CALLBACK;
+   }
+   return result;
+}
+
 namespace {
 
 struct WriteState {

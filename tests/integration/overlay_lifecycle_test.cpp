@@ -107,4 +107,41 @@ TEST (Renderer, LostAnchorDiscardsPresentationQueuedBeforeRendererReady)
    EXPECT_FALSE (overlay.set_active (true));
 }
 
+TEST (Renderer, EnrichmentKeepsPricingVisibleUntilReplacementSnapshot)
+{
+   QTemporaryDir profile;
+   ASSERT_TRUE (profile.isValid ());
+   gv::ui::OverlayWindow overlay { {
+      .web_dir = std::filesystem::path { GRIMVAULT_TEST_SOURCE_DIR } / "web",
+      .user_data_dir = profile.path ().toStdWString (),
+   } };
+   QRect visible;
+   int conceals = 0;
+   int paints = 0;
+   QObject::connect (&overlay, &gv::ui::OverlayWindow::card_area_changed, [&] (QRect area) {
+      visible = area;
+      if (area.isEmpty ()) {
+         ++conceals;
+      } else {
+         ++paints;
+      }
+   });
+   const QRect game { 0, 0, 1600, 1000 };
+   const QRect anchor { 500, 100, 400, 500 };
+   gv::api::TooltipLookup lookup;
+   lookup.canonical_name = "Spellbook";
+   lookup.rarity = "epic";
+   lookup.pricing.median = 540;
+   overlay.anchor_shown (game, {}, { 400, 500 }, true, true, { 500, 100 });
+   overlay.present (lookup, game, anchor, false);
+   ASSERT_TRUE (wait_until ([&] { return !visible.isEmpty (); }, 10000));
+   const int before_conceals = conceals;
+   const int before_paints = paints;
+   lookup.market_analysis.active_listings.count = 422;
+   overlay.present (lookup, game, anchor, false);
+   EXPECT_FALSE (visible.isEmpty ());
+   ASSERT_TRUE (wait_until ([&] { return paints > before_paints; }, 3000));
+   EXPECT_EQ (conceals, before_conceals);
+   EXPECT_FALSE (visible.isEmpty ());
+}
 }

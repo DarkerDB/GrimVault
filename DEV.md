@@ -191,6 +191,18 @@ API calls log DNS, connect, TLS, first-byte, total, request id, and server
 phase timings. Repeated identical hovers use a short account-scoped memory
 cache, so the common second hover avoids another network round trip.
 
+A held tooltip is analyzed once, with no timed refresh. Changing the item,
+changing widget selections, or explicitly scanning again starts a new analysis.
+Pricing and cheap item context load first; selected gems, trade chat, quests,
+recipes and drop sources follow in one optional enrichment response. The visible
+pricing card stays up while enrichment loads, and enrichment does not replay
+its entrance animation. If enrichment fails, the pricing card remains usable.
+
+Hover requests use a cancellable transport loop that checks for replacement or
+loss every 20ms while waiting for the server. Both phases share a cancellation
+ticket, so a stale second phase cannot start after a newer hover. Logs label
+analysis.ready / analysis.failed with phase=pricing|widgets.
+
 Tooltip tracking detects once, refines to ~1px at full resolution, then draws from
 clamp(cursor + offset) at 120 Hz with per-frame presence and identity checks
 for immediate disappearance and settled replacement.
