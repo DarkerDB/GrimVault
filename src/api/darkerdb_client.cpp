@@ -3,6 +3,7 @@
 #include <gv/api/darkerdb_client.h>
 #include <gv/auth/session.h>
 #include <gv/core/api_contract.h>
+#include <gv/core/cancellation.h>
 #include <gv/core/diagnostics.h>
 #include <gv/core/env_resolver.h>
 #include <gv/core/http.h>
@@ -365,8 +366,8 @@ core::Result<PingResult> parse_ping_response (std::string_view response)
 struct DDBClient::Impl {
    Config cfg;
    gv::auth::Session* session = nullptr;
-   std::atomic<std::uint64_t> general_cancel_epoch { 0 };
-   std::atomic<std::uint64_t> analysis_cancel_epoch { 0 };
+   core::Cancellation general_cancellation;
+   core::Cancellation analysis_cancellation;
 
    struct Req {
       std::string_view method;  // "GET" or "POST"
@@ -471,12 +472,18 @@ struct DDBClient::Impl {
       if (analysis_curl) curl_easy_cleanup (analysis_curl);
    }
 
-   core::Result<Res> http_once (const Req& req, const std::string& bearer, CURLcode& transport_code)
+   core::Result<Res> http_once (const Req& req, const std::string& bearer, CURLcode& transport_code,
+                                core::Cancellation::Ticket ticket)
    {
       auto& lane_lock = req.latency_critical ? analysis_curl_lock : general_curl_lock;
       auto& lane_curl = req.latency_critical ? analysis_curl : general_curl;
-      auto& cancel_epoch = req.latency_critical ? analysis_cancel_epoch : general_cancel_epoch;
+      auto& cancellation = req.latency_critical ? analysis_cancellation : general_cancellation;
       std::lock_guard lock { lane_lock };
+      if (cancellation.cancelled (ticket)) {
+         transport_code = CURLE_ABORTED_BY_CALLBACK;
+         return core::fail (
+            core::Error::make (core::ErrorKind::ExternalApi, "darkerdb: request cancelled"));
+      }
 
       if (!lane_curl) lane_curl = curl_easy_init ();
       CURL* curl = lane_curl;
@@ -507,8 +514,8 @@ struct DDBClient::Impl {
       WriteState write_state { &res.body, k_max_response_bytes, false };
       HeaderState header_state;
       CancelState cancel_state {
-         .epoch = &cancel_epoch,
-         .request_epoch = cancel_epoch.load (std::memory_order_relaxed),
+         .epoch = &cancellation.epoch (),
+         .request_epoch = ticket,
       };
       char err_buf[CURL_ERROR_SIZE] { 0 };
       curl_easy_setopt (curl, CURLOPT_ERRORBUFFER, err_buf);
@@ -620,6 +627,8 @@ struct DDBClient::Impl {
 
    core::Result<Res> http (const Req& req)
    {
+      auto& cancellation = req.latency_critical ? analysis_cancellation : general_cancellation;
+      const auto ticket = cancellation.ticket ();
       const int attempts = req.retryable ? 1 + static_cast<int> (k_retry_delays_ms.size ()) : 1;
 
       core::Result<Res> last =
@@ -629,15 +638,16 @@ struct DDBClient::Impl {
       int delay_ms = 0;
 
       for (int attempt = 1; attempt <= attempts; ++attempt) {
-         if (delay_ms > 0) {
-            std::this_thread::sleep_for (std::chrono::milliseconds { delay_ms });
+         if (!cancellation.wait (ticket, std::chrono::milliseconds { delay_ms })) {
+            return core::fail (
+               core::Error::make (core::ErrorKind::ExternalApi, "darkerdb: request cancelled"));
          }
 
          auto bearer = bearer_for (req);
          if (!bearer.has_value ()) return core::fail (bearer.error ());
 
          CURLcode transport_code = CURLE_OK;
-         auto res = http_once (req, *bearer, transport_code);
+         auto res = http_once (req, *bearer, transport_code, ticket);
          if (!res.has_value ()) {
             last = core::fail (res.error ());
             if (req.retryable && attempt < attempts && retryable_curl_code (transport_code)) {
@@ -695,13 +705,13 @@ DDBClient::~DDBClient () = default;
 
 void DDBClient::cancel_pending () noexcept
 {
-   impl_->general_cancel_epoch.fetch_add (1, std::memory_order_relaxed);
-   impl_->analysis_cancel_epoch.fetch_add (1, std::memory_order_relaxed);
+   impl_->general_cancellation.cancel ();
+   impl_->analysis_cancellation.cancel ();
 }
 
 void DDBClient::cancel_analysis () noexcept
 {
-   impl_->analysis_cancel_epoch.fetch_add (1, std::memory_order_relaxed);
+   impl_->analysis_cancellation.cancel ();
 }
 
 core::Result<TooltipLookup> DDBClient::lookup_tooltip (std::string_view raw_text,
@@ -1057,8 +1067,8 @@ core::Result<CollectionResult> DDBClient::collect (const CollectionSample& sampl
       .timeout = std::chrono::milliseconds { 30000 },
       .max_response_bytes = 64 * 1024,
       .protocols = "https",
-      .cancel_epoch = &impl_->general_cancel_epoch,
-      .cancel_epoch_at = impl_->general_cancel_epoch.load (std::memory_order_relaxed),
+      .cancel_epoch = &impl_->general_cancellation.epoch (),
+      .cancel_epoch_at = impl_->general_cancellation.ticket (),
    });
    if (!uploaded.has_value ()) return core::fail (uploaded.error ());
    if (uploaded->status < 200 || uploaded->status >= 300) {

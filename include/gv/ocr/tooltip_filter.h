@@ -56,9 +56,11 @@ class RejectedTooltips
    using Clock = std::chrono::steady_clock;
    static constexpr std::chrono::seconds k_retry_after { 2 };
    static constexpr std::size_t k_capacity = 32;
+   static constexpr std::chrono::seconds k_max_retry_after { 60 };
 
    // Input: the observation whose OCR was not a tooltip. Output: suppression
-   // until now + 2s. Example: a one-line button is ignored on the next frame.
+   // initially for 2s, then 4s, 8s, up to 60s for repeated noise.
+   // Example: rejecting the same button at t=0s and t=2s suppresses it until t=6s.
    void reject (const TooltipObservation& observation, Clock::time_point now = Clock::now ());
 
    // Match content and size, never coordinates alone. Example: new item text
@@ -70,6 +72,8 @@ class RejectedTooltips
    struct Entry {
       TooltipObservation observation;
       Clock::time_point expires;
+      std::chrono::seconds delay { k_retry_after };
+      Clock::time_point forget_after;
    };
    mutable std::mutex lock_;
    std::vector<Entry> entries_;

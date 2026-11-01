@@ -75,7 +75,7 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
    throw 'Release build failed.'
 }
-& ctest --test-dir $BuildDirectory --output-on-failure -L 'unit|integration|e2e'
+& (Join-Path $PSScriptRoot '../qa/check.ps1') -BuildDirectory $BuildDirectory
 if ($LASTEXITCODE -ne 0) {
    throw 'Release tests failed.'
 }

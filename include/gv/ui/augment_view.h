@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gv/ui/presentation_trace.h>
+
 #include <gv/core/result.h>
 #include <gv/ui/augment_payload.h>
 #include <gv/ui/overlay_window.h>
@@ -50,7 +52,7 @@ class AugmentView
    ~AugmentView ();
 
    void present (const gv::api::TooltipLookup& lookup, const QRect& game, const QRect& anchor,
-                 bool animate = true);
+                 bool animate = true, PresentationTrace trace = {});
 
    void clear ();
 

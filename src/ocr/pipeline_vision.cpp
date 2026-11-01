@@ -189,13 +189,13 @@ void Pipeline::Impl::vision_loop ()
    while (running.load (std::memory_order_relaxed)) {
       std::optional<capture::Frame> next;
       {
-         std::lock_guard lock { capture_lock };
+         std::unique_lock lock { capture_lock };
+         frame_ready.wait (lock, [this] { return !running.load () || pending_frame.has_value (); });
+         if (!running.load ()) {
+            return;
+         }
          next = std::move (pending_frame);
          pending_frame.reset ();
-      }
-      if (!next.has_value ()) {
-         std::this_thread::sleep_for (std::chrono::milliseconds (5));
-         continue;
       }
 
       capture::Frame frame = std::move (*next);
@@ -461,6 +461,7 @@ void Pipeline::Impl::vision_loop ()
       {
          std::lock_guard lock { vision_lock };
          pending_vision = std::move (output);
+         vision_ready.notify_one ();
       }
    }
 }

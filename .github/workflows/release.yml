@@ -166,8 +166,16 @@ jobs:
               $webview = Start-Process tools\build\MicrosoftEdgeWebView2Setup.exe `
                  -ArgumentList '/silent', '/install' -Wait -PassThru
               if ($webview.ExitCode -ne 0) { throw "WebView2 install failed: $($webview.ExitCode)" }
-              ctest --test-dir $build --output-on-failure -L 'unit|e2e|integration'
+              ./tools/qa/check.ps1 -BuildDirectory $build
               if ($LASTEXITCODE -ne 0) { throw 'Release tests failed.' }
+
+         - name: Upload regression evidence
+           if: always()
+           uses: actions/upload-artifact@v4
+           with:
+              name: regression-results-${{ env.TARGET_ENV }}
+              path: build/release-windows-${{ env.TARGET_ENV }}/regression-results/
+              if-no-files-found: warn
 
          - name: Sign application
            shell: pwsh

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <gv/ui/presentation_trace.h>
+
 #include <gv/ui/layout.h>
 
 #include <QObject>
@@ -42,7 +44,7 @@ class OverlayWindow : public QObject
    ~OverlayWindow () override;
 
    void present (const gv::api::TooltipLookup& lookup, const QRect& game, const QRect& anchor,
-                 bool animate = true);
+                 bool animate = true, PresentationTrace trace = {});
    void clear ();
    bool set_active (bool active);
 

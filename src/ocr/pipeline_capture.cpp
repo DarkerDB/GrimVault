@@ -1,6 +1,7 @@
 #include <gv/core/environment.h>
 #include <gv/core/logger.h>
 #include <gv/ocr/capture_policy.h>
+#include <gv/ocr/capture_activity.h>
 #include <gv/ocr/evidence.h>
 #include <gv/ocr/preprocessor.h>
 #include <gv/ocr/tooltip_state.h>
@@ -23,6 +24,9 @@ namespace gv::ocr {
 
 void Pipeline::Impl::capture_loop ()
 {
+   CaptureActivity activity;
+   bool previous_idle = false;
+   auto next_capture = std::chrono::steady_clock::now ();
    void* current_target = nullptr;
    bool session_active = false;
    int continuous_errors = 0;
@@ -87,6 +91,19 @@ void Pipeline::Impl::capture_loop ()
          continue;
       }
 
+      const auto tick = std::chrono::steady_clock::now ();
+      const bool moved = activity.observe (capture::cursor_now (), tick);
+      if ((moved || forced) && previous_idle) {
+         next_capture = tick;
+      }
+      if (tick < next_capture) {
+         std::this_thread::sleep_for (std::chrono::milliseconds { 8 });
+         continue;
+      }
+      const bool idle = activity.idle (tick, tracking.load (), forced);
+      previous_idle = idle;
+      next_capture = tick + (idle ? std::chrono::milliseconds { 333 } : current_interval ());
+
       const bool target_changed = now_target != current_target;
       if (target_changed) rearm_continuous ();
 
@@ -125,6 +142,7 @@ void Pipeline::Impl::capture_loop ()
          std::lock_guard lock { capture_lock };
          if (pending_frame.has_value ()) ++dropped_frames;
          pending_frame = std::move (*frame_res);
+         frame_ready.notify_one ();
       }
 
       if (const auto now = std::chrono::steady_clock::now ();
@@ -139,8 +157,6 @@ void Pipeline::Impl::capture_loop ()
          }
          last_drop_report = now;
       }
-
-      std::this_thread::sleep_for (current_interval ());
    }
 
    if (session_active) {

@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "description": "Manually transcribed public Lyre fixture. Whitespace is ignored; every letter, sign, decimal and digit must match.",
+  "max_warm_line_ms": 500,
+  "cases": [
+    {"id":"lyre-title","image":"lyre_socketed_stats.png","locale":"en","title":true,"rect":[180,7,145,48],"expected":"Lyre","scales":[1,1.25,1.5,2]},
+    {"id":"move-speed","image":"lyre_socketed_stats.png","locale":"en","rect":[145,88,230,31],"expected":"Move Speed -12","scales":[1,1.25,1.5,2]},
+    {"id":"resourcefulness","image":"lyre_socketed_stats.png","locale":"en","rect":[135,124,250,31],"expected":"Resourcefulness 5","scales":[1,1.25,1.5,2]},
+    {"id":"buff-duration","image":"lyre_socketed_stats.png","locale":"en","rect":[80,163,350,31],"expected":"+4.9% Buff Duration Bonus","scales":[1,1.25,1.5,2]},
+    {"id":"luck","image":"lyre_socketed_stats.png","locale":"en","rect":[180,198,140,35],"expected":"+27 Luck","scales":[1,1.25,1.5,2]},
+    {"id":"armor","image":"lyre_socketed_stats.png","locale":"en","rect":[60,236,390,33],"expected":"+13 Additional Armor Rating","scales":[1,1.25,1.5,2]},
+    {"id":"interaction-speed","image":"lyre_socketed_stats.png","locale":"en","rect":[62,271,390,35],"expected":"+3.2% Regular Interaction Speed","scales":[1,1.25,1.5,2]}
+  ]
+}

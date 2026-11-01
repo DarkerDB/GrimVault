@@ -137,3 +137,35 @@ TEST (RejectedTooltips, BoundedCacheEvictsOldestObservation)
    observation.box.w = 500;
    EXPECT_FALSE (rejected.contains (observation, 16, 8, t0));
 }
+
+TEST (RejectedTooltips, RepeatedNoiseBacksOffButNewContentRemainsEligible)
+{
+   gv::ocr::RejectedTooltips rejected;
+   gv::ocr::TooltipObservation noise;
+   noise.box = { 100, 100, 500, 400 };
+   rejected.reject (noise, t0);
+   EXPECT_FALSE (rejected.contains (noise, 16, 8, t0 + 2s));
+   rejected.reject (noise, t0 + 2s);
+   EXPECT_TRUE (rejected.contains (noise, 16, 8, t0 + 5s));
+   EXPECT_FALSE (rejected.contains (noise, 16, 8, t0 + 6s));
+   rejected.reject (noise, t0 + 6s);
+   EXPECT_TRUE (rejected.contains (noise, 16, 8, t0 + 13s));
+   auto item = noise;
+   item.identity.bits.fill (~0ull);
+   EXPECT_FALSE (rejected.contains (item, 16, 8, t0 + 13s));
+   rejected.reject (noise, t0 + 400s);
+   EXPECT_FALSE (rejected.contains (noise, 16, 8, t0 + 402s));
+}
+
+TEST (RejectedTooltips, BackoffIsCappedAtOneMinute)
+{
+   gv::ocr::RejectedTooltips rejected;
+   gv::ocr::TooltipObservation noise;
+   noise.box = { 100, 100, 500, 400 };
+   auto now = t0;
+   for (int attempt = 0; attempt < 10; ++attempt) {
+      rejected.reject (noise, now);
+      now += 60s;
+   }
+   EXPECT_FALSE (rejected.contains (noise, 16, 8, now));
+}

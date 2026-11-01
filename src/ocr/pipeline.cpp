@@ -86,6 +86,11 @@ void Pipeline::on_sample (SampleCallback cb)
    impl_->sample_cb = std::move (cb);
 }
 
+void Pipeline::set_samples_enabled (bool enabled)
+{
+   impl_->samples_enabled.store (enabled);
+}
+
 void Pipeline::set_active_window (void* hwnd)
 {
    if (impl_->window.exchange (hwnd) != hwnd) {
@@ -209,8 +214,15 @@ core::Result<void> Pipeline::start (TooltipCallback on_tooltip)
 void Pipeline::stop () noexcept
 {
    if (!impl_) return;
-   if (!impl_->running.exchange (false)) return;
+   {
+      std::scoped_lock guard { impl_->capture_lock, impl_->vision_lock };
+      if (!impl_->running.exchange (false)) {
+         return;
+      }
+   }
 
+   impl_->frame_ready.notify_all ();
+   impl_->vision_ready.notify_all ();
    if (impl_->capture_thread.joinable ()) impl_->capture_thread.join ();
    if (impl_->vision_thread.joinable ()) impl_->vision_thread.join ();
    if (impl_->ocr_thread.joinable ()) impl_->ocr_thread.join ();

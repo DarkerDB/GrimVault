@@ -97,6 +97,7 @@ class Pipeline
    void on_anchor (AnchorCallback cb);
    void on_anchor_lost (AnchorLostCallback cb);
    void on_sample (SampleCallback cb);
+   void set_samples_enabled (bool enabled);
 
    void set_active_window (void* hwnd);  // HWND or nullptr to capture monitor
 

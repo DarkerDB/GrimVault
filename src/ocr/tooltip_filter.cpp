@@ -59,13 +59,23 @@ bool looks_like_tooltip (std::string_view text) noexcept
 void RejectedTooltips::reject (const TooltipObservation& observation, Clock::time_point now)
 {
    std::lock_guard guard { lock_ };
-   std::erase_if (entries_, [now] (const Entry& entry) { return entry.expires <= now; });
+   std::erase_if (entries_, [now] (const Entry& entry) { return entry.forget_after <= now; });
+   for (auto& entry : entries_) {
+      if (entry.observation.cacheable (observation, 16, 8)) {
+         entry.delay = std::min (entry.delay * 2, k_max_retry_after);
+         entry.observation = observation;
+         entry.expires = now + entry.delay;
+         entry.forget_after = now + std::chrono::minutes { 5 };
+         return;
+      }
+   }
 
    if (entries_.size () == k_capacity) {
       entries_.erase (entries_.begin ());
    }
 
-   entries_.push_back ({ observation, now + k_retry_after });
+   entries_.push_back (
+      { observation, now + k_retry_after, k_retry_after, now + std::chrono::minutes { 5 } });
 }
 
 bool RejectedTooltips::contains (const TooltipObservation& observation, int max_bits,

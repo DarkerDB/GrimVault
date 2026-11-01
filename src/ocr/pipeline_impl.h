@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -33,6 +34,7 @@ struct Pipeline::Impl {
    std::atomic<bool> automatic { true };
    std::atomic<bool> performance_mode { false };
    std::atomic<bool> detect_only { false };
+   std::atomic<bool> samples_enabled { false };
    std::atomic<bool> tracking { false };
    std::atomic<bool> reset_requested { false };
    std::atomic<std::uint64_t> generation { 0 };
@@ -44,6 +46,7 @@ struct Pipeline::Impl {
    std::thread vision_thread;
    std::thread ocr_thread;
    std::mutex capture_lock;
+   std::condition_variable frame_ready;
    std::optional<capture::Frame> pending_frame;
 
    struct VisionOut {
@@ -55,6 +58,7 @@ struct Pipeline::Impl {
    };
 
    std::mutex vision_lock;
+   std::condition_variable vision_ready;
    std::optional<VisionOut> pending_vision;
    TooltipCallback callback;
    AnchorCallback anchor_cb;

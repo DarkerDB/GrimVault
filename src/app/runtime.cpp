@@ -8,6 +8,7 @@
 #include <gv/capture/capture_service.h>
 #include <gv/cli/cli.h>
 #include <gv/collection/collector.h>
+#include <gv/core/deferred_work.h>
 #include <gv/collection/log_artifact.h>
 #include <gv/core/crash_handler.h>
 #include <gv/core/diagnostics.h>
@@ -345,7 +346,9 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
    api_cfg.client_id = std::string { active_env.client_id };
    gv::api::DDBClient api_client { api_cfg, &session, db->get () };
    gv::collection::Collector collection { api_client };
+   std::atomic<std::uint64_t> sample_epoch { 0 };
    const auto collection_install_id = gv::core::diagnostics::install_id (data_dir);
+   gv::core::DeferredWork sample_work;
 
    gv::vision::TooltipDetector detector;
    if (auto r =
@@ -420,11 +423,16 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
          gv::core::Logger::info ("Evidence directory: {}", pipe_cfg.evidence_dir.string ());
       }
       pipeline = std::make_unique<gv::ocr::Pipeline> (*capture, detector, langs, pipe_cfg);
-      pipeline->on_sample ([&collection, &collection_install_id] (gv::ocr::TooltipSample sample) {
-         if (!collection.enabled ()) return;
-         std::vector<unsigned char> png;
-         if (!cv::imencode (".png", sample.image, png)) return;
-         collection.submit ({
+      pipeline->on_sample ([&] (gv::ocr::TooltipSample sample) {
+         const auto epoch = sample_epoch.load ();
+         sample_work.submit ([&collection, &collection_install_id, &sample_epoch, epoch,
+                              sample = std::move (sample)] {
+            if (sample_epoch.load () != epoch) return;
+            if (!collection.enabled ()) return;
+            std::vector<unsigned char> png;
+            if (!cv::imencode (".png", sample.image, png)) return;
+            if (sample_epoch.load () != epoch) return;
+            collection.submit ({
                .channel = "tooltip",
                .content_type = "image/png",
                .body = std::string { reinterpret_cast<const char*> (png.data ()), png.size () },
@@ -445,6 +453,7 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
                   } },
                },
             });
+         });
       });
 
       if (opts.detect_only) {
@@ -661,6 +670,8 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
       &settings_sync, &gv::app::SettingsSync::poll_succeeded, &app,
       [&, settings_ready, settings_failure_notified] (int, bool improvement_enabled) {
          collection.set_enabled (improvement_enabled);
+         if (!improvement_enabled) sample_epoch.fetch_add (1);
+         if (pipeline) pipeline->set_samples_enabled (improvement_enabled);
          collect_log ();
          tray.set_connection_state (gv::ui::ConnectionState::Ready);
          *settings_failure_notified = false;
@@ -689,6 +700,8 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
       [&, signed_state, signed_subject, settings_ready, settings_failure_notified, do_sign_in] {
          settings_sync.stop ();
          collection.set_enabled (false);
+         sample_epoch.fetch_add (1);
+         if (pipeline) pipeline->set_samples_enabled (false);
          *signed_state = false;
          signed_subject->clear ();
          *settings_ready = false;
@@ -712,6 +725,8 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
    QObject::connect (&tray, &gv::ui::TrayIcon::sign_out_requested, &app, [&] {
       settings_sync.stop ();
       collection.set_enabled (false);
+      sample_epoch.fetch_add (1);
+      if (pipeline) pipeline->set_samples_enabled (false);
       auto r = session.sign_out (false);
       *signed_state = false;
       signed_subject->clear ();
@@ -749,6 +764,8 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
 
          settings_sync.stop ();
          collection.set_enabled (false);
+         sample_epoch.fetch_add (1);
+         if (pipeline) pipeline->set_samples_enabled (false);
          controller.set_authenticated (false);
          if (identity_changed || !now) {
             auto scoped = scope_settings (settings_repo, principal);
@@ -862,6 +879,7 @@ int run_gui_impl (int argc, char** argv, GuiOptions opts)
    settings_sync.stop ();
    controller.stop ();
    if (pipeline) pipeline->stop ();
+   sample_work.stop ();
    collection.stop ();
    tracker.reset ();
    hotkeys.reset ();

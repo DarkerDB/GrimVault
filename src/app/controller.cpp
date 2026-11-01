@@ -4,6 +4,8 @@
 #include <gv/api/darkerdb_client.h>
 #include <gv/core/hotkey_manager.h>
 #include <gv/core/logger.h>
+#include <gv/core/deferred_work.h>
+#include <gv/app/analysis_selection.h>
 #include <gv/db/database.h>
 #include <gv/db/repos/user_hotkeys_repo.h>
 #include <gv/db/repos/user_settings_repo.h>
@@ -135,15 +137,16 @@ struct Controller::Impl {
    struct AnalysisJob {
       ocr::RecognizedTooltip tooltip;
       std::string language;
-      std::vector<std::string> enabled_widgets;
+      AnalysisSelection::Snapshot selection;
    };
    std::thread analysis_thread;
+   std::unique_ptr<SQLite::Database> history_db;
+   core::DeferredWork history_work;
    std::mutex analysis_lock;
    std::condition_variable analysis_ready;
    std::optional<AnalysisJob> pending_analysis;
    bool analysis_stopping = false;
-   std::mutex widgets_lock;
-   std::vector<std::string> enabled_widgets;
+   AnalysisSelection selection;
 
    // Cache of currently bound accelerators by action id.
    std::mutex hk_lock;
@@ -281,20 +284,16 @@ struct Controller::Impl {
       }
       analysis_ready.notify_one ();
       if (analysis_thread.joinable ()) analysis_thread.join ();
+      history_work.stop ();
    }
 
    void enqueue_analysis (const ocr::RecognizedTooltip& rt)
    {
       if (deps.api) deps.api->cancel_analysis ();
       const auto current_language = language ();
-      std::vector<std::string> widgets;
-      {
-         std::lock_guard lk { widgets_lock };
-         widgets = enabled_widgets;
-      }
       {
          std::lock_guard lk { analysis_lock };
-         pending_analysis = AnalysisJob { rt, current_language, std::move (widgets) };
+         pending_analysis = AnalysisJob { rt, current_language, selection.snapshot () };
       }
       analysis_ready.notify_one ();
    }
@@ -308,8 +307,10 @@ struct Controller::Impl {
          bool initial;
          {
             std::unique_lock lk { analysis_lock };
-            const auto ready = [this] {
-               return analysis_stopping || pending_analysis.has_value ();
+            const auto ready = [this, &current_analysis] {
+               return analysis_stopping || pending_analysis.has_value () ||
+                      (current_analysis &&
+                       !selection.current (current_analysis->selection.revision));
             };
             if (current_analysis) analysis_ready.wait_for (lk, k_analysis_refresh_interval, ready);
             else analysis_ready.wait (lk, ready);
@@ -319,6 +320,7 @@ struct Controller::Impl {
                current_analysis = std::move (pending_analysis);
                pending_analysis.reset ();
             }
+            current_analysis->selection = selection.snapshot ();
             job = *current_analysis;
          }
 
@@ -339,7 +341,7 @@ struct Controller::Impl {
          const auto analysis_started = std::chrono::steady_clock::now ();
          auto result = deps.api->analyze_tooltip (
             job.tooltip.text, job.language, job.tooltip.confidence,
-            capture::backend_name (job.tooltip.backend), job.tooltip.gems, job.enabled_widgets,
+            capture::backend_name (job.tooltip.backend), job.tooltip.gems, job.selection.widgets,
             job.tooltip.rarity, k_analysis_refresh_interval);
          const auto analysis_ms = std::chrono::duration_cast<std::chrono::milliseconds> (
                                      std::chrono::steady_clock::now () - analysis_started)
@@ -361,6 +363,9 @@ struct Controller::Impl {
                                             {
                                                { "reason", "stale_after_request" },
                                             });
+            continue;
+         }
+         if (!selection.current (job.selection.revision)) {
             continue;
          }
          if (!result.has_value ()) {
@@ -405,7 +410,15 @@ struct Controller::Impl {
                                                { "confidence", lookup.pricing.confidence },
                                                { "elapsed_ms", std::to_string (analysis_ms) },
                                             });
-         if (initial) persist_find (lookup);
+         if (initial) {
+            std::int64_t active_session;
+            {
+               std::lock_guard lock { session_lock };
+               active_session = session_id;
+            }
+            history_work.submit (
+               [this, lookup, active_session] { persist_find (lookup, active_session); });
+         }
          {
             std::lock_guard lk { browse_lock };
             last_price_check_path = api::price_check_path (lookup);
@@ -415,9 +428,12 @@ struct Controller::Impl {
          QMetaObject::invokeMethod (
             &self,
             [guard, lookup = std::move (lookup), rect = job.tooltip.rect,
-             generation = job.tooltip.generation] () mutable {
+             generation = job.tooltip.generation, revision = job.selection.revision,
+             captured_at = job.tooltip.captured_at,
+             queued_at = std::chrono::steady_clock::now ()] () mutable {
                if (!guard || !guard->impl_->deps.overlay) return;
                if (!guard->impl_->authenticated.load ()) return;
+               if (!guard->impl_->selection.current (revision)) return;
                if (guard->impl_->mode.load () == Mode::Disabled) return;
                if (guard->impl_->deps.pipeline &&
                    !guard->impl_->deps.pipeline->is_current (generation))
@@ -438,14 +454,15 @@ struct Controller::Impl {
                const QRect game { bounds.x, bounds.y, bounds.w, bounds.h };
                const QRect anchor { bounds.x + rect.x, bounds.y + rect.y, rect.w, rect.h };
 
-               guard->impl_->deps.overlay->present (lookup, game, anchor, true);
-               core::log::ui.event ("overlay.presented",
+               guard->impl_->deps.overlay->present (lookup, game, anchor, true,
+                                                    { generation, captured_at, queued_at });
+               core::log::ui.event ("overlay.queued",
                                     {
                                        { "generation", std::to_string (generation) },
                                        { "item_id", lookup.item_id },
                                     });
                if (guard->impl_->deps.pipeline)
-                  guard->impl_->deps.pipeline->record_evidence (generation, "overlay_presented",
+                  guard->impl_->deps.pipeline->record_evidence (generation, "overlay_queued",
                                                                 {
                                                                    { "item_id", lookup.item_id },
                                                                 });
@@ -455,16 +472,19 @@ struct Controller::Impl {
       }
    }
 
-   void persist_find (const api::TooltipLookup& lookup)
+   void persist_find (const api::TooltipLookup& lookup, std::int64_t active_session)
    {
       if (!deps.db) return;
-      std::int64_t active_session = 0;
-      {
-         std::lock_guard lk { session_lock };
-         active_session = session_id;
-      }
       if (active_session == 0) return;
       try {
+         if (!history_db) {
+            const auto path = deps.db->path ().u8string ();
+            history_db =
+               std::make_unique<SQLite::Database> (std::string { path.begin (), path.end () },
+                                                   SQLite::OPEN_READWRITE | SQLite::OPEN_FULLMUTEX);
+            history_db->exec ("PRAGMA foreign_keys = ON");
+            history_db->exec ("PRAGMA busy_timeout = 5000");
+         }
          nlohmann::json attrs {
             { "item_id", lookup.item_id },
             { "quantity", lookup.quantity },
@@ -477,7 +497,7 @@ struct Controller::Impl {
                { "roll_percentile", roll.roll_percentile },
             });
          }
-         SQLite::Statement ins { deps.db->sqlite (), R"sql(
+         SQLite::Statement ins { *history_db, R"sql(
             INSERT INTO item_finds (
                session_id, found_at, canonical_name, locres_hash, rarity,
                attrs_json, market_price, vendor_price, fingerprint
@@ -528,6 +548,9 @@ Controller::Controller (Dependencies deps, QObject* parent)
             self,
             [self, ev] {
                if (!self) return;
+               if (self->impl_->deps.pipeline &&
+                   !self->impl_->deps.pipeline->is_current (ev.generation))
+                  return;
                self->impl_->live_anchor = ev;
                self->impl_->has_live_anchor = true;
                self->impl_->apply_anchor ();
@@ -537,6 +560,7 @@ Controller::Controller (Dependencies deps, QObject* parent)
 
       impl_->deps.pipeline->on_anchor_lost ([self] () {
          if (!self) return;
+         if (self->impl_->deps.api) self->impl_->deps.api->cancel_analysis ();
          QMetaObject::invokeMethod (
             self,
             [self] {
@@ -565,10 +589,17 @@ Mode Controller::mode () const noexcept
 
 void Controller::set_enabled_widgets (std::vector<std::string> widgets)
 {
-   std::sort (widgets.begin (), widgets.end ());
-   widgets.erase (std::unique (widgets.begin (), widgets.end ()), widgets.end ());
-   std::lock_guard lk { impl_->widgets_lock };
-   impl_->enabled_widgets = std::move (widgets);
+   if (!impl_->selection.set (std::move (widgets))) {
+      return;
+   }
+   if (impl_->deps.api) {
+      impl_->deps.api->cancel_analysis ();
+   }
+   // Synchronize with the condition-variable predicate before notifying.
+   {
+      std::lock_guard guard { impl_->analysis_lock };
+   }
+   impl_->analysis_ready.notify_one ();
 }
 
 void Controller::set_authenticated (bool authenticated, std::string principal)

@@ -18,6 +18,7 @@ struct OverlayWindow::Impl {
       gv::api::TooltipLookup lookup;
       QRect game;
       QRect anchor;
+      PresentationTrace trace;
    };
 
    Config config;
@@ -141,11 +142,11 @@ void OverlayWindow::fail_webview (std::string reason)
 }
 
 void OverlayWindow::present (const gv::api::TooltipLookup& lookup, const QRect& game,
-                             const QRect& anchor, bool animate)
+                             const QRect& anchor, bool animate, PresentationTrace trace)
 {
-   impl_->last = Impl::LastPresentation { lookup, game, anchor };
+   impl_->last = Impl::LastPresentation { lookup, game, anchor, trace };
    if (impl_->active && impl_->augment) {
-      impl_->augment->present (lookup, game, anchor, animate);
+      impl_->augment->present (lookup, game, anchor, animate, trace);
    }
 }
 

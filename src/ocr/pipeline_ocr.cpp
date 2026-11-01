@@ -59,13 +59,14 @@ void Pipeline::Impl::ocr_loop ()
    while (running.load (std::memory_order_relaxed)) {
       std::optional<VisionOut> next;
       {
-         std::lock_guard lock { vision_lock };
+         std::unique_lock lock { vision_lock };
+         vision_ready.wait (lock,
+                            [this] { return !running.load () || pending_vision.has_value (); });
+         if (!running.load ()) {
+            return;
+         }
          next = std::move (pending_vision);
          pending_vision.reset ();
-      }
-      if (!next.has_value ()) {
-         std::this_thread::sleep_for (std::chrono::milliseconds (5));
-         continue;
       }
 
       VisionOut item = std::move (*next);
@@ -89,9 +90,7 @@ void Pipeline::Impl::ocr_loop ()
       const auto identity_key = item.observation.identity.key ();
       if (!item.refresh) {
          const auto found = std::find_if (cache.begin (), cache.end (), [&] (const Cached& value) {
-            return value.family == family &&
-                   value.observation.cacheable (item.observation, config.identity_bits,
-                                                config.identity_size_px);
+            return value.family == family && value.observation.exact_content (item.observation);
          });
          if (found != cache.end ()) {
             evidence.event (item.generation, "ocr_cache_hit",
@@ -320,7 +319,7 @@ void Pipeline::Impl::ocr_loop ()
          evidence.ocr (item.generation, crop, evidence_lines, text, confidence);
          const capture::Rect sample_rect { sample_box.x, sample_box.y, sample_box.width,
                                            sample_box.height };
-         if (sample_cb) {
+         if (sample_cb && samples_enabled.load ()) {
             try {
                sample_cb (TooltipSample {
                   .generation = item.generation,

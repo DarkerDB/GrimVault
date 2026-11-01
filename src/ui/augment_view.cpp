@@ -93,6 +93,7 @@ class SnapshotWindow final : public QWidget
    }
 
    std::function<void (QRect)> on_area;
+   std::function<void ()> on_first_paint;
 
    // Dashboard opacity, multiplied into the enter animation's own fade so
    // a mid-hover change repaints without restarting the animation.
@@ -148,6 +149,7 @@ class SnapshotWindow final : public QWidget
       enter_.stop ();
       hide ();
       image_ = {};
+      on_first_paint = {};
       enter_progress_ = 0.0;
       if (!area_.isEmpty ()) report ({});
    }
@@ -171,6 +173,11 @@ class SnapshotWindow final : public QWidget
       painter.scale (scale, scale);
       painter.translate (-origin);
       painter.drawImage (rect (), image_);
+      painter.end ();
+      if (on_first_paint && enter_progress_ * opacity_ > 0.0 && !image_.isNull ()) {
+         auto painted = std::exchange (on_first_paint, {});
+         painted ();
+      }
    }
 
   private:
@@ -195,6 +202,7 @@ struct AugmentView::Impl {
       QRect game;
       QRect anchor;
       bool animate = true;
+      PresentationTrace trace;
    };
 
    AugmentView* owner = nullptr;
@@ -209,6 +217,7 @@ struct AugmentView::Impl {
    bool warm = false;
    bool prewarming = false;
    std::optional<PendingPresentation> waiting;
+   PresentationTrace trace;
 
    // Legacy lookup-driven placement (present ()).
    QRect legacy_game;
@@ -359,7 +368,7 @@ void AugmentView::Impl::prewarm ()
    if (waiting.has_value ()) {
       auto pending = std::move (*waiting);
       waiting.reset ();
-      owner->present (pending.lookup, pending.game, pending.anchor, pending.animate);
+      owner->present (pending.lookup, pending.game, pending.anchor, pending.animate, pending.trace);
       return;
    }
    prewarming = true;
@@ -391,16 +400,17 @@ void AugmentView::anchor_lost ()
 }
 
 void AugmentView::present (const gv::api::TooltipLookup& lookup, const QRect& game,
-                           const QRect& anchor, bool animate)
+                           const QRect& anchor, bool animate, PresentationTrace trace)
 {
    auto* impl = impl_.get ();
 
    if (!impl->host || !impl->host->ready ()) {
-      impl->waiting = Impl::PendingPresentation { lookup, game, anchor, animate };
+      impl->waiting = Impl::PendingPresentation { lookup, game, anchor, animate, trace };
       core::Logger::debug ("augment: queued render until WebView2 is ready");
       return;
    }
 
+   impl->trace = trace;
    impl->pending_seq = ++impl->seq;
    impl->prewarming = false;
    impl->legacy_game = game;
@@ -620,13 +630,15 @@ void AugmentView::Impl::capture_to_snapshot (const QRect& rect)
 
    const std::uint64_t capture_seq = pending_seq;
    const bool capture_animate = pending_animate;
+   const auto capture_trace = trace;
    QPointer<QTimer> guard { &follow };
    host->resize (rect.size (), scale);
 
    // Let Chromium present the resized visual once before CapturePreview.
-   QTimer::singleShot (0, &follow, [this, guard, capture_seq, capture_animate, rect] {
-      host->capture_png (
-         [this, guard, capture_seq, capture_animate, rect] (std::vector<std::uint8_t> png) {
+   QTimer::singleShot (
+      0, &follow, [this, guard, capture_seq, capture_animate, capture_trace, rect] {
+         host->capture_png ([this, guard, capture_seq, capture_animate, capture_trace,
+                             rect] (std::vector<std::uint8_t> png) {
             if (!guard) return;
             if (capture_seq == 0 || capture_seq != pending_seq) return;
             if (!anchored && legacy_game.isEmpty ()) return;
@@ -640,10 +652,27 @@ void AugmentView::Impl::capture_to_snapshot (const QRect& rect)
             }
 
             // The monitor's own ratio, not `scale` — see SnapshotWindow::present.
+            snapshot->on_first_paint = [capture_trace] {
+               if (capture_trace.generation == 0) return;
+               const auto now = std::chrono::steady_clock::now ();
+               const auto milliseconds = [now] (auto start) {
+                  return std::chrono::duration_cast<std::chrono::milliseconds> (now - start)
+                     .count ();
+               };
+               core::log::ui.event (
+                  "overlay.first_paint",
+                  {
+                     { "generation", std::to_string (capture_trace.generation) },
+                     { "capture_to_paint_ms",
+                       std::to_string (milliseconds (capture_trace.captured_at)) },
+                     { "ui_queue_to_paint_ms",
+                       std::to_string (milliseconds (capture_trace.queued_at)) },
+                  });
+            };
             snapshot->present (std::move (image), rect, screen::scale_at (rect.center ()),
                                capture_animate);
          });
-   });
+      });
 }
 
 }  // namespace gv::ui
