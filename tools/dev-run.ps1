@@ -58,7 +58,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $OutputEncoding = $utf8NoBom
 
 # Invoked from a WSL shell via Linux pwsh: this is a Windows build, so
-# re-exec under Windows PowerShell through the W: mapping (see DEV.md).
+# re-exec under Windows PowerShell through the W: mapping (see README.md).
 if ($IsLinux) {
    $winScript = if ($PSCommandPath -like '/mnt/*') { wslpath -w $PSCommandPath }
                 else                               { 'W:' + ($PSCommandPath -replace '/', '\') }
@@ -107,7 +107,7 @@ if ($root -like '\\*') {
 }
 
 # Source lives in WSL, reached via the W: mapping of \\wsl.localhost\Ubuntu
-# (see DEV.md). The build tree must stay on a local Windows drive: MSVC and
+# (see README.md). The build tree must stay on a local Windows drive: MSVC and
 # Qt tooling spawn cmd.exe (no UNC cwd), and object/PDB writes over the 9P
 # bridge are slow and flaky.
 $remote = $root -like '\\*'

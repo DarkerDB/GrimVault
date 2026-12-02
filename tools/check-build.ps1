@@ -33,7 +33,7 @@ param (
 $ErrorActionPreference = "Stop"
 
 # Invoked from a WSL shell via Linux pwsh: this is a Windows build, so
-# re-exec under Windows PowerShell through the W: mapping (see DEV.md).
+# re-exec under Windows PowerShell through the W: mapping (see README.md).
 if ($IsLinux) {
    $winScript = if ($PSCommandPath -like '/mnt/*') { wslpath -w $PSCommandPath }
                 else                               { 'W:' + ($PSCommandPath -replace '/', '\') }
@@ -80,7 +80,7 @@ if ($root -like '\\*') {
 }
 
 # Build tree stays on a local Windows drive when the source lives in WSL
-# (W: mapping of \\wsl.localhost\Ubuntu; see DEV.md): MSVC and Qt tooling
+# (W: mapping of \\wsl.localhost\Ubuntu; see README.md): MSVC and Qt tooling
 # spawn cmd.exe (no UNC cwd), and build-output writes over 9P are slow.
 $remote = $root -like '\\*'
 if (-not $remote) {
