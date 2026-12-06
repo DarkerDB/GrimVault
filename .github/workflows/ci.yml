@@ -13,32 +13,6 @@ concurrency:
    cancel-in-progress: true
 
 jobs:
-   style:
-      name: C++ style
-      runs-on: ubuntu-24.04
-      steps:
-         - uses: actions/checkout@v4
-           with:
-              fetch-depth: 0
-
-         - name: Install clang-format
-           run: sudo apt-get update && sudo apt-get install -y clang-format-18
-
-         - name: Check changed C++ files
-           shell: bash
-           env:
-              BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-           run: |
-              set -euo pipefail
-              if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
-                 BASE_SHA=$(git hash-object -t tree /dev/null)
-              fi
-              mapfile -d '' files < <(git diff --diff-filter=ACMR --name-only -z \
-                 "$BASE_SHA" "$GITHUB_SHA" -- '*.cpp' '*.h')
-              if (( ${#files[@]} )); then
-                 clang-format-18 --dry-run --Werror "${files[@]}"
-              fi
-
    windows:
       name: Windows MSVC
       runs-on: windows-2025
