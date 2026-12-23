@@ -107,6 +107,7 @@ function Start-LockHolder {
    param (
       [string] $DllPath,
       [switch] $HoldMutex,
+      [switch] $FileLockOnly,
       [int] $ReleaseAfterSeconds = 0,
       [string] $Tag = 'holder'
    )
@@ -115,15 +116,18 @@ function Start-LockHolder {
    New-Item -ItemType Directory -Force $dir | Out-Null
    $readyFile = Join-Path $dir 'ready.txt'
    $stopFile = Join-Path $dir 'stop.txt'
+   $releasedFile = Join-Path $dir 'released.txt'
    $scriptFile = Join-Path $dir 'hold.ps1'
 
    $scriptContent = @'
 param (
    [string] $DllPath,
    [int] $HoldMutex,
+   [int] $FileLockOnly,
    [int] $ReleaseAfterSeconds,
    [string] $ReadyFile,
-   [string] $StopFile
+   [string] $StopFile,
+   [string] $ReleasedFile
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @"
@@ -145,6 +149,7 @@ public static class GvLockHelper {
 
 $mutex = [IntPtr]::Zero
 $mod = [IntPtr]::Zero
+$stream = $null
 try {
    if ($HoldMutex -ne 0) {
       $mutex = [GvLockHelper]::CreateMutexW([IntPtr]::Zero, $true, 'Global\GrimVault.SingleInstance.v1')
@@ -153,9 +158,13 @@ try {
       }
    }
    if ($DllPath) {
-      $mod = [GvLockHelper]::LoadLibraryExW($DllPath, [IntPtr]::Zero, 0x1100)
-      if ($mod -eq [IntPtr]::Zero) {
-         throw "LoadLibraryExW($DllPath) failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+      if ($FileLockOnly -ne 0) {
+         $stream = [IO.File]::Open($DllPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+      } else {
+         $mod = [GvLockHelper]::LoadLibraryExW($DllPath, [IntPtr]::Zero, 0x1100)
+         if ($mod -eq [IntPtr]::Zero) {
+            throw "LoadLibraryExW($DllPath) failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+         }
       }
    }
    Set-Content -LiteralPath $ReadyFile -Value 'ready' -Encoding ascii
@@ -169,23 +178,28 @@ try {
       Start-Sleep -Milliseconds 100
    }
 } finally {
+   if ($stream) { $stream.Dispose() }
    if ($mod -ne [IntPtr]::Zero) { [void][GvLockHelper]::FreeLibrary($mod) }
    if ($mutex -ne [IntPtr]::Zero) {
       [void][GvLockHelper]::ReleaseMutex($mutex)
       [void][GvLockHelper]::CloseHandle($mutex)
    }
+   Set-Content -LiteralPath $ReleasedFile -Value ([DateTime]::UtcNow.ToString('o')) -Encoding ascii
 }
 '@
    Set-Content -LiteralPath $scriptFile -Value $scriptContent -Encoding utf8
 
    $holdMutexInt = if ($HoldMutex) { '1' } else { '0' }
+   $fileLockInt = if ($FileLockOnly) { '1' } else { '0' }
    $args = @(
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptFile,
       '-DllPath', $DllPath,
       '-HoldMutex', $holdMutexInt,
+      '-FileLockOnly', $fileLockInt,
       '-ReleaseAfterSeconds', $ReleaseAfterSeconds.ToString(),
       '-ReadyFile', $readyFile,
-      '-StopFile', $stopFile
+      '-StopFile', $stopFile,
+      '-ReleasedFile', $releasedFile
    )
    $proc = Start-Process -FilePath 'pwsh' -ArgumentList $args -WindowStyle Hidden -PassThru
 
@@ -201,9 +215,10 @@ try {
    }
 
    return [pscustomobject]@{
-      Process  = $proc
-      StopFile = $stopFile
-      Dir      = $dir
+      Process      = $proc
+      StopFile     = $stopFile
+      ReleasedFile = $releasedFile
+      Dir          = $dir
    }
 }
 
@@ -342,9 +357,9 @@ try {
    Assert-True ($null -ne $oldDefaultDir) 'Baseline 2.1.2 did not install DirectML.dll to any expected location'
 
    $holder = Start-LockHolder -DllPath (Join-Path $oldDefaultDir 'DirectML.dll') `
-      -HoldMutex -ReleaseAfterSeconds 0 -Tag 'baseline-212'
+      -HoldMutex -ReleaseAfterSeconds 0 -Tag 'baseline-212-uninst'
    try {
-      # First confirm 2.1.2's Uninstall.exe silently skips locked DirectML.dll
+      # Confirm 2.1.2's Uninstall.exe silently skips locked DirectML.dll
       # while still reporting exit 0 and deleting the Uninstall registry entry.
       $uninst212Exe = Join-Path $oldDefaultDir 'Uninstall.exe'
       $uninst212 = Invoke-Installer $uninst212Exe @('/S', "_?=$oldDefaultDir")
@@ -352,19 +367,30 @@ try {
       Write-Host "2.1.2 held-file uninstall: exit=$($uninst212.ExitCode) DirectML.dll_left_behind=$dmlStillLeftBehind"
       Assert-True ($uninst212.ExitCode -eq 0) "Expected 2.1.2 Uninstall.exe to report success (got $($uninst212.ExitCode))"
       Assert-True $dmlStillLeftBehind 'Expected 2.1.2 Uninstall.exe to leave locked DirectML.dll behind on disk'
-
-      # Then run 2.1.2's installer ("clean reinstall" after uninstall) while
-      # DirectML.dll and the mutex are still held: 2.1.2's broken OpenMutex
-      # skips the wait immediately and hits the locked DirectML.dll.
-      $reinstall212 = Invoke-Installer $oldInstaller @('/S')
-      Write-Host "2.1.2 held-file reinstall: exit=$($reinstall212.ExitCode) elapsed=$($reinstall212.Seconds)s"
-
-      $caught212Bug = ($reinstall212.ExitCode -ne 0) -or ($reinstall212.Seconds -lt 10.0)
-      Assert-True $caught212Bug `
-         "Expected 2.1.2 to fail or skip waiting when DirectML.dll is held (exit=$($reinstall212.ExitCode), elapsed=$($reinstall212.Seconds)s)"
-      $results['Case 0 (2.1.2 baseline fails held-file)'] = "PASS (default dir=$oldDefaultDir; uninstall exit=0 left DirectML.dll locked; reinstall exit=$($reinstall212.ExitCode) in $($reinstall212.Seconds)s without waiting)"
    } finally {
       Stop-LockHolder $holder
+   }
+
+   # Place a stale/corrupt sentinel at DirectML.dll and hold it open + hold the
+   # single-instance mutex: 2.1.2's broken OpenMutex skips waiting, fails to
+   # overwrite DirectML.dll (in /S mode NSIS silently skips locked files and
+   # still returns exit 0; interactively it pops the write-error dialog),
+   # leaving the stale DirectML.dll intact instead of installing 1.15.4.
+   $staleDml = Join-Path $oldDefaultDir 'DirectML.dll'
+   Set-Content -LiteralPath $staleDml -Value 'stale-locked-directml-sentinel' -Encoding ascii
+   $staleSha = Get-Sha256 $staleDml
+
+   $holder2 = Start-LockHolder -DllPath $staleDml -HoldMutex -FileLockOnly `
+      -ReleaseAfterSeconds 0 -Tag 'baseline-212-reinstall'
+   try {
+      $reinstall212 = Invoke-Installer $oldInstaller @('/S')
+      $postSha = Get-Sha256 $staleDml
+      Write-Host "2.1.2 held-file reinstall: exit=$($reinstall212.ExitCode) elapsed=$($reinstall212.Seconds)s stale_unoverwritten=$($postSha -eq $staleSha)"
+      Assert-True (($reinstall212.ExitCode -ne 0) -or ($postSha -eq $staleSha)) `
+         "Expected 2.1.2 to fail or fail to overwrite locked DirectML.dll (exit=$($reinstall212.ExitCode), sha=$postSha)"
+      $results['Case 0 (2.1.2 baseline fails held-file)'] = "PASS (default dir=$oldDefaultDir; uninstall exit=0 left DirectML.dll locked; reinstall exit=$($reinstall212.ExitCode) without waiting left stale DirectML.dll unoverwritten)"
+   } finally {
+      Stop-LockHolder $holder2
    }
 
    # ---------------------------------------------------------------------------
@@ -411,11 +437,13 @@ try {
       -HoldMutex -ReleaseAfterSeconds 4 -Tag 'case2b'
    try {
       $r2b = Invoke-Installer $newInstaller @('/S')
+      $released2b = Test-Path $holder.ReleasedFile
    } finally {
       Stop-LockHolder $holder
    }
-   Write-Host "Case 2b update: exit=$($r2b.ExitCode) elapsed=$($r2b.Seconds)s"
+   Write-Host "Case 2b update: exit=$($r2b.ExitCode) elapsed=$($r2b.Seconds)s lock_released_before_finish=$released2b"
    Assert-True ($r2b.ExitCode -eq 0) "Case 2b update failed (exit $($r2b.ExitCode))"
+   Assert-True $released2b 'Case 2b installer finished before lock was released'
    Assert-True ($r2b.Seconds -ge 3.0) "Case 2b installer did not wait for lock release ($($r2b.Seconds)s)"
    Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $newExeExpectedSha256 `
       -ExpectBundledDirectMlLog -Label 'Case 2b (post-update)'
@@ -433,11 +461,13 @@ try {
       -ReleaseAfterSeconds 4 -Tag 'case2c'
    try {
       $r2c = Invoke-Installer $newInstaller @('/S')
+      $released2c = Test-Path $holder.ReleasedFile
    } finally {
       Stop-LockHolder $holder
    }
-   Write-Host "Case 2c update: exit=$($r2c.ExitCode) elapsed=$($r2c.Seconds)s"
+   Write-Host "Case 2c update: exit=$($r2c.ExitCode) elapsed=$($r2c.Seconds)s lock_released_before_finish=$released2c"
    Assert-True ($r2c.ExitCode -eq 0) "Case 2c update failed (exit $($r2c.ExitCode))"
+   Assert-True $released2c 'Case 2c installer finished before DirectML.dll lock was released'
    Assert-True ($r2c.Seconds -ge 3.0) "Case 2c installer did not wait for DirectML.dll lock release ($($r2c.Seconds)s)"
    Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $newExeExpectedSha256 `
       -ExpectBundledDirectMlLog -Label 'Case 2c (post-update)'
