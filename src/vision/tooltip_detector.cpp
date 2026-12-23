@@ -1,4 +1,5 @@
 #include <gv/core/logger.h>
+#include <gv/vision/directml_loader.h>
 #include <gv/vision/tooltip_detector.h>
 
 #include <dml_provider_factory.h>
@@ -51,6 +52,12 @@ struct TooltipDetector::Impl
       Ort::SessionOptions options;
       options.SetGraphOptimizationLevel (GraphOptimizationLevel::ORT_ENABLE_ALL);
       if (gpu) {
+         auto directml_ready = ensure_bundled_directml ();
+
+         if (!directml_ready.has_value ()) {
+            throw Ort::Exception (directml_ready.error ().message, ORT_FAIL);
+         }
+
          options.DisableMemPattern ();
          options.SetExecutionMode (ExecutionMode::ORT_SEQUENTIAL);
          const OrtDmlApi* api = nullptr;
