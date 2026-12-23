@@ -418,29 +418,37 @@ try {
    $results['Case 1 (Clean install + doctor)'] = "PASS (exit=0 in $($r1.Seconds)s, installed to $defaultInstallDir)"
 
    # ---------------------------------------------------------------------------
-   # Case 2a: 2.1.2 -> branch update (closed, in-place at LocalAppData\Programs\GrimVault)
+   # Case 2a: 2.1.2 -> branch update (closed)
    # ---------------------------------------------------------------------------
    Write-Host "`n=== Case 2a: Update from 2.1.2 (closed) ==="
    Reset-GrimVaultState
-   $r = Invoke-Installer $oldInstaller @('/S', "/D=$defaultInstallDir")
+   $r = Invoke-Installer $oldInstaller @('/S')
    Assert-True ($r.ExitCode -eq 0) "Case 2a 2.1.2 install failed (exit $($r.ExitCode))"
-   Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $oldExeExpectedSha256 -Label 'Case 2a (pre-update 2.1.2)'
+   $old2aDir = Find-InstalledDir (Get-UninstallRegInfo)
+   Assert-True ($null -ne $old2aDir) 'Case 2a 2.1.2 install directory not found'
+   Assert-WorkingInstall -InstallDir $old2aDir -ExpectedExeSha256 $oldExeExpectedSha256 -Label 'Case 2a (pre-update 2.1.2)'
 
    $r2a = Invoke-Installer $newInstaller @('/S')
    Assert-True ($r2a.ExitCode -eq 0) "Case 2a update failed (exit $($r2a.ExitCode))"
+   if ($old2aDir -ne $defaultInstallDir) {
+      Assert-True (-not (Test-Path (Join-Path $old2aDir 'grimvault.exe'))) "Case 2a left old grimvault.exe in $old2aDir"
+      Assert-True (-not (Test-Path (Join-Path $old2aDir 'DirectML.dll'))) "Case 2a left old DirectML.dll in $old2aDir"
+   }
    Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $newExeExpectedSha256 `
       -ExpectBundledDirectMlLog -Label 'Case 2a (post-update)'
-   $results['Case 2a (Update 2.1.2 closed)'] = "PASS (exit=0 in $($r2a.Seconds)s)"
+   $results['Case 2a (Update 2.1.2 closed)'] = "PASS (exit=0 in $($r2a.Seconds)s, migrated from $old2aDir to $defaultInstallDir)"
 
    # ---------------------------------------------------------------------------
    # Case 2b: 2.1.2 -> branch update (mutex + DirectML.dll held, released during wait)
    # ---------------------------------------------------------------------------
    Write-Host "`n=== Case 2b: Update from 2.1.2 (mutex + DirectML.dll released during wait) ==="
    Reset-GrimVaultState
-   $r = Invoke-Installer $oldInstaller @('/S', "/D=$defaultInstallDir")
+   $r = Invoke-Installer $oldInstaller @('/S')
    Assert-True ($r.ExitCode -eq 0) "Case 2b 2.1.2 install failed (exit $($r.ExitCode))"
+   $old2bDir = Find-InstalledDir (Get-UninstallRegInfo)
+   Assert-True ($null -ne $old2bDir) 'Case 2b 2.1.2 install directory not found'
 
-   $holder = Start-LockHolder -DllPath (Join-Path $defaultInstallDir 'DirectML.dll') `
+   $holder = Start-LockHolder -DllPath (Join-Path $old2bDir 'DirectML.dll') `
       -HoldMutex -ReleaseAfterSeconds 4 -Tag 'case2b'
    try {
       $r2b = Invoke-Installer $newInstaller @('/S')
@@ -452,6 +460,9 @@ try {
    Assert-True ($r2b.ExitCode -eq 0) "Case 2b update failed (exit $($r2b.ExitCode))"
    Assert-True $released2b 'Case 2b installer finished before lock was released'
    Assert-True ($r2b.Seconds -ge 3.0) "Case 2b installer did not wait for lock release ($($r2b.Seconds)s)"
+   if ($old2bDir -ne $defaultInstallDir) {
+      Assert-True (-not (Test-Path (Join-Path $old2bDir 'DirectML.dll'))) "Case 2b left old DirectML.dll in $old2bDir"
+   }
    Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $newExeExpectedSha256 `
       -ExpectBundledDirectMlLog -Label 'Case 2b (post-update)'
    $results['Case 2b (Update 2.1.2 mutex+DirectML released during wait)'] = "PASS (waited $($r2b.Seconds)s, exit=0)"
@@ -461,10 +472,12 @@ try {
    # ---------------------------------------------------------------------------
    Write-Host "`n=== Case 2c: Update from 2.1.2 (DirectML.dll only released during wait) ==="
    Reset-GrimVaultState
-   $r = Invoke-Installer $oldInstaller @('/S', "/D=$defaultInstallDir")
+   $r = Invoke-Installer $oldInstaller @('/S')
    Assert-True ($r.ExitCode -eq 0) "Case 2c 2.1.2 install failed (exit $($r.ExitCode))"
+   $old2cDir = Find-InstalledDir (Get-UninstallRegInfo)
+   Assert-True ($null -ne $old2cDir) 'Case 2c 2.1.2 install directory not found'
 
-   $holder = Start-LockHolder -DllPath (Join-Path $defaultInstallDir 'DirectML.dll') `
+   $holder = Start-LockHolder -DllPath (Join-Path $old2cDir 'DirectML.dll') `
       -ReleaseAfterSeconds 4 -Tag 'case2c'
    try {
       $r2c = Invoke-Installer $newInstaller @('/S')
@@ -476,9 +489,34 @@ try {
    Assert-True ($r2c.ExitCode -eq 0) "Case 2c update failed (exit $($r2c.ExitCode))"
    Assert-True $released2c 'Case 2c installer finished before DirectML.dll lock was released'
    Assert-True ($r2c.Seconds -ge 3.0) "Case 2c installer did not wait for DirectML.dll lock release ($($r2c.Seconds)s)"
+   if ($old2cDir -ne $defaultInstallDir) {
+      Assert-True (-not (Test-Path (Join-Path $old2cDir 'DirectML.dll'))) "Case 2c left old DirectML.dll in $old2cDir"
+   }
    Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $newExeExpectedSha256 `
       -ExpectBundledDirectMlLog -Label 'Case 2c (post-update)'
    $results['Case 2c (Update 2.1.2 DirectML-only released during wait)'] = "PASS (waited $($r2c.Seconds)s, exit=0)"
+
+   # ---------------------------------------------------------------------------
+   # Case 2d: In-place reinstall in %LOCALAPPDATA%\Programs\GrimVault with
+   #          DirectML.dll held and released during wait (tests preinstall wait
+   #          even when uninstall registry entry was already removed)
+   # ---------------------------------------------------------------------------
+   Write-Host "`n=== Case 2d: In-place reinstall with DirectML.dll held (no registry entry) ==="
+   Remove-Item -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GrimVault' -Recurse -Force -ErrorAction SilentlyContinue
+   $holder = Start-LockHolder -DllPath (Join-Path $defaultInstallDir 'DirectML.dll') `
+      -ReleaseAfterSeconds 4 -Tag 'case2d'
+   try {
+      $r2d = Invoke-Installer $newInstaller @('/S')
+      $released2d = Test-Path $holder.ReleasedFile
+   } finally {
+      Stop-LockHolder $holder
+   }
+   Write-Host "Case 2d in-place reinstall: exit=$($r2d.ExitCode) elapsed=$($r2d.Seconds)s lock_released_before_finish=$released2d"
+   Assert-True ($r2d.ExitCode -eq 0) "Case 2d in-place reinstall failed (exit $($r2d.ExitCode))"
+   Assert-True $released2d 'Case 2d installer finished before DirectML.dll lock was released'
+   Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $newExeExpectedSha256 `
+      -ExpectBundledDirectMlLog -Label 'Case 2d (in-place)'
+   $results['Case 2d (In-place reinstall DirectML-only released during wait)'] = "PASS (waited $($r2d.Seconds)s, exit=0)"
 
    # ---------------------------------------------------------------------------
    # Case 3: 2.1.2 installed in Documents\GrimVault -> migrated cleanly, settings kept
@@ -529,10 +567,12 @@ try {
    # ---------------------------------------------------------------------------
    Write-Host "`n=== Case 4: Held file never released ==="
    Reset-GrimVaultState
-   $r = Invoke-Installer $oldInstaller @('/S', "/D=$defaultInstallDir")
+   $r = Invoke-Installer $oldInstaller @('/S')
    Assert-True ($r.ExitCode -eq 0) "Case 4 2.1.2 install failed (exit $($r.ExitCode))"
+   $old4Dir = Find-InstalledDir (Get-UninstallRegInfo)
+   Assert-True ($null -ne $old4Dir) 'Case 4 2.1.2 install directory not found'
 
-   $holder = Start-LockHolder -DllPath (Join-Path $defaultInstallDir 'DirectML.dll') `
+   $holder = Start-LockHolder -DllPath (Join-Path $old4Dir 'DirectML.dll') `
       -HoldMutex -ReleaseAfterSeconds 0 -Tag 'case4-never-released'
    try {
       $r4 = Invoke-Installer $newInstaller @('/S')
@@ -542,9 +582,9 @@ try {
    Write-Host "Case 4 never-released update: exit=$($r4.ExitCode) elapsed=$($r4.Seconds)s"
    Assert-True ($r4.ExitCode -ne 0) "Case 4 installer unexpectedly succeeded while DirectML.dll was locked forever"
    Assert-True ($r4.Seconds -ge 12.0) "Case 4 installer did not wait full ~15s timeout before aborting ($($r4.Seconds)s)"
-   Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $oldExeExpectedSha256 `
+   Assert-WorkingInstall -InstallDir $old4Dir -ExpectedExeSha256 $oldExeExpectedSha256 `
       -Label 'Case 4 (2.1.2 preserved)'
-   $results['Case 4 (Never released aborts + keeps 2.1.2 working)'] = "PASS (aborted exit=$($r4.ExitCode) after $($r4.Seconds)s; 2.1.2 intact)"
+   $results['Case 4 (Never released aborts + keeps 2.1.2 working)'] = "PASS (aborted exit=$($r4.ExitCode) after $($r4.Seconds)s; 2.1.2 intact in $old4Dir)"
 
    # ---------------------------------------------------------------------------
    # Case 5: Uninstall of branch build (held -> aborts intact; closed -> clean removal)
