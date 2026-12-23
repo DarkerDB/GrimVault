@@ -62,8 +62,16 @@ class ReleaseManifest:
    def to_json (self) -> str:
       """Serialize this manifest as indented UTF-8 JSON with a trailing newline.
 
-         manifest.to_json ()
-         -> '{\n   "version": "2.1.3",\n   "target_env": "prod",\n   ...\n}\n'
+         ReleaseManifest (
+            version="2.1.3",
+            target_env="prod",
+            channel="stable",
+            installer="GrimVault-Setup-prod-2.1.3.exe",
+            sha256="1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0",
+         ).to_json ()
+         -> '{\\n   "version": "2.1.3",\\n   "target_env": "prod",\\n   "channel": "stable",\\n'
+            '   "installer": "GrimVault-Setup-prod-2.1.3.exe",\\n'
+            '   "sha256": "1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0"\\n}\\n'
       """
       return json.dumps (asdict (self), indent=3) + "\n"
 
@@ -73,8 +81,16 @@ class ReleaseManifest:
 
          ReleaseManifest.from_json (
             '{"version":"2.1.3","target_env":"prod","channel":"stable",'
-            '"installer":"GrimVault-Setup-prod-2.1.3.exe","sha256":"<64-hex>"}'
-         ) -> ReleaseManifest (version="2.1.3", target_env="prod", channel="stable", ...)
+            '"installer":"GrimVault-Setup-prod-2.1.3.exe",'
+            '"sha256":"1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0"}'
+         )
+         -> ReleaseManifest (
+               version="2.1.3",
+               target_env="prod",
+               channel="stable",
+               installer="GrimVault-Setup-prod-2.1.3.exe",
+               sha256="1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0",
+            )
       """
       try:
          data = json.loads (raw)

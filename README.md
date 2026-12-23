@@ -77,7 +77,9 @@ uploads the signed installer, checksum, and `release.json` manifest write-once
 to its own versioned URL without changing any update feed or the website's
 `latest` download. Installed clients are not notified, testers who install the
 quiet build will not be downgraded, and re-publishing an already-used version
-fails rather than overwriting published files.
+fails rather than overwriting published files. If a quiet upload is interrupted
+before `release.json` is written, that version cannot be retried or flagged;
+publish a new version instead.
 
 1. Run **Actions -> Release** (`workflow_dispatch`) with:
    - `version`: e.g. `2.1.3`

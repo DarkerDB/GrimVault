@@ -268,7 +268,8 @@ def _promote_feed (
       #   result = {
       #      "version": "2.1.4", "channel": "stable",
       #      "installer_url": "https://releases.darkerdb.com/grimvault/2.1.4/GrimVault-Setup-prod-2.1.4.exe",
-      #      "sha256": "<64-hex>", "updated_feeds": ["grimvault/appcast.xml"],
+      #      "sha256": "cceb56a4083566e9eed0e2c6a36ca352ab6eb951e19347d3358390ee5b2016cc",
+      #      "updated_feeds": ["grimvault/appcast.xml"],
       #      "skipped_feeds": [], "updated_latest": false
       #   }
       _promote_feed (..., feed_key="grimvault/appcast-beta.xml", skip_if_older=True, result=result)
@@ -276,7 +277,8 @@ def _promote_feed (
       #   result = {
       #      "version": "2.1.4", "channel": "stable",
       #      "installer_url": "https://releases.darkerdb.com/grimvault/2.1.4/GrimVault-Setup-prod-2.1.4.exe",
-      #      "sha256": "<64-hex>", "updated_feeds": ["grimvault/appcast.xml"],
+      #      "sha256": "cceb56a4083566e9eed0e2c6a36ca352ab6eb951e19347d3358390ee5b2016cc",
+      #      "updated_feeds": ["grimvault/appcast.xml"],
       #      "skipped_feeds": ["grimvault/appcast-beta.xml"], "updated_latest": false
       #   }
    """
