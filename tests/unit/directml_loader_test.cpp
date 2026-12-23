@@ -13,6 +13,11 @@
 
 namespace {
 
+// Creates a uniquely named empty directory under the system temp folder.
+//
+// Example:
+//   make_temp_dir ("missing")
+//   // -> "C:/Temp/gv-directml-test-missing-123456789" (created on disk)
 std::filesystem::path make_temp_dir (const std::string& suffix)
 {
    const auto stamp = std::chrono::steady_clock::now ().time_since_epoch ().count ();

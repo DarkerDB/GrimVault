@@ -2,6 +2,9 @@
 
 #include <gv/core/logger.h>
 
+#include <dml_provider_factory.h>
+#include <onnxruntime_cxx_api.h>
+
 #ifdef _WIN32
 #include <Windows.h>
 #endif
@@ -47,6 +50,10 @@ struct ModuleHandle
    }
 };
 
+// Reads a little-endian uint16_t from two bytes.
+//
+// Example:
+//   read_u16_le ({ 0x64, 0x86 }) -> 0x8664 (IMAGE_FILE_MACHINE_AMD64)
 std::uint16_t read_u16_le (const std::uint8_t* data) noexcept
 {
    return static_cast<std::uint16_t> (
@@ -55,6 +62,10 @@ std::uint16_t read_u16_le (const std::uint8_t* data) noexcept
    );
 }
 
+// Reads a little-endian uint32_t from four bytes.
+//
+// Example:
+//   read_u32_le ({ 0x40, 0x00, 0x00, 0x00 }) -> 64 (PE header offset)
 std::uint32_t read_u32_le (const std::uint8_t* data) noexcept
 {
    return static_cast<std::uint32_t> (data [0])
@@ -63,6 +74,11 @@ std::uint32_t read_u32_le (const std::uint8_t* data) noexcept
       | (static_cast<std::uint32_t> (data [3]) << 24U);
 }
 
+// Returns the directory containing the current process executable.
+//
+// Example:
+//   executable_directory ()
+//   // -> Ok("C:/Users/runneradmin/AppData/Local/Programs/GrimVault")
 core::Result<std::filesystem::path> executable_directory ()
 {
    std::wstring buffer (MAX_PATH, L'\0');
@@ -93,6 +109,12 @@ core::Result<std::filesystem::path> executable_directory ()
    return std::filesystem::path { buffer }.parent_path ();
 }
 
+// Verifies the DOS MZ header, PE\0\0 signature, and AMD64 machine field on
+// disk before calling LoadLibraryExW.
+//
+// Example:
+//   validate_pe_x64 ("C:/Temp/x86-directml/DirectML.dll")
+//   // -> Err(Ocr, "directml: unexpected architecture 0x014c in C:/Temp/x86-directml/DirectML.dll")
 core::Result<void> validate_pe_x64 (const std::filesystem::path& dll_path)
 {
    std::ifstream file { dll_path, std::ios::binary };
@@ -172,6 +194,13 @@ core::Result<void> validate_pe_x64 (const std::filesystem::path& dll_path)
    return {};
 }
 
+// Loads `directory/DirectML.dll` after x64 PE validation and verifies both the
+// named and ordinal-2 DMLCreateDevice1 exports. Keeps the module pinned in the
+// process when `pin_module` is true; frees it on return when false.
+//
+// Example:
+//   load_from_directory ("C:/Temp/empty", false)
+//   // -> Err(Ocr, "directml: bundled DirectML.dll not found at C:/Temp/empty/DirectML.dll")
 core::Result<std::filesystem::path> load_from_directory (
    const std::filesystem::path& directory,
    bool                         pin_module
@@ -289,6 +318,26 @@ core::Result<std::filesystem::path> probe_bundled_directml (
       "directml: unsupported platform"
    ));
 #endif
+}
+
+void enable_directml (Ort::SessionOptions& options)
+{
+   auto directml_ready = ensure_bundled_directml ();
+
+   if (!directml_ready.has_value ()) {
+      throw Ort::Exception (directml_ready.error ().message, ORT_FAIL);
+   }
+
+   options.DisableMemPattern ();
+   options.SetExecutionMode (ExecutionMode::ORT_SEQUENTIAL);
+   const OrtDmlApi* api = nullptr;
+   Ort::ThrowOnError (Ort::GetApi ().GetExecutionProviderApi (
+      "DML", ORT_API_VERSION, reinterpret_cast<const void**> (&api)));
+   OrtDmlDeviceOptions device {
+      .Preference = OrtDmlPerformancePreference::HighPerformance,
+      .Filter = OrtDmlDeviceFilter::Gpu,
+   };
+   Ort::ThrowOnError (api->SessionOptionsAppendExecutionProvider_DML2 (options, &device));
 }
 
 }  // namespace gv::vision

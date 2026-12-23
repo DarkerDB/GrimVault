@@ -200,12 +200,11 @@ endif ()
 # A running GrimVault holds every DLL this installer overwrites (DirectML.dll
 # is extracted first alphabetically), and NSIS's Abort/Retry/Ignore on a locked
 # file lets Ignore leave a broken mixed-version install. Wait for both the
-# single-instance mutex and exclusive write access to the core binaries before
-# extracting or uninstalling — GrimVaultWaitForClose / un.GrimVaultWaitForClose
-# are injected into the local NSIS template below.
+# single-instance mutex and exclusive write access to the core binaries in both
+# the selected destination and any previous installation directory before
+# running a previous uninstaller or extracting files.
 set (CPACK_NSIS_EXTRA_PREINSTALL_COMMANDS "
-   Push \"$INSTDIR\"
-   Call GrimVaultWaitForClose
+   Call GrimVaultRunPreinstall
 ")
 
 # CPack skips its Start Menu macro during silent installs. Create the canonical
@@ -216,7 +215,8 @@ string (APPEND CPACK_NSIS_EXTRA_INSTALL_COMMANDS "
    CreateShortCut '$SMPROGRAMS\\GrimVault\\GrimVault.lnk' '$INSTDIR\\grimvault.exe' '' '$INSTDIR\\grimvault.exe' 0
 ")
 string (APPEND CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS "
-   Push \"$INSTDIR\"
+   Push ''
+   Push '$INSTDIR'
    Call un.GrimVaultWaitForClose
    Delete '$SMPROGRAMS\\GrimVault\\GrimVault.lnk'
    RMDir '$SMPROGRAMS\\GrimVault'
@@ -274,6 +274,19 @@ endif ()
 # same GrimVault identity as the application, and waits for running instances
 # and locked binaries before uninstalling or extracting files. CPack searches
 # CMAKE_MODULE_PATH before its built-in templates.
+# Replaces the first inclusive [start_marker .. end_marker] block in `text`
+# with `replacement` and stores the result in `${out_var}` in the caller scope.
+# Aborts configure with FATAL_ERROR if either marker is missing.
+#
+# Example:
+#   grimvault_replace_nsis_block (
+#      "before\nFunction un.onInit\n  old\nFunctionEnd\nafter"
+#      "Function un.onInit\n"
+#      "FunctionEnd"
+#      "Function un.onInit\n  new\nFunctionEnd"
+#      out
+#   )
+#   # -> out = "before\nFunction un.onInit\n  new\nFunctionEnd\nafter"
 function (grimvault_replace_nsis_block text start_marker end_marker replacement out_var)
    string (FIND "${text}" "${start_marker}" start_pos)
    if (start_pos EQUAL -1)
@@ -333,15 +346,113 @@ string (REPLACE "${grimvault_nsis_userinfo}"
    "  ; for System::Call in GrimVaultWaitForClose\n  ReserveFile /plugin 'System.dll'"
    grimvault_nsis_template "${grimvault_nsis_template}")
 
+set (grimvault_nsis_default_dir_var "  Var IS_DEFAULT_INSTALLDIR")
+string (FIND "${grimvault_nsis_template}" "${grimvault_nsis_default_dir_var}"
+   grimvault_nsis_default_dir_var_offset)
+if (grimvault_nsis_default_dir_var_offset EQUAL -1)
+   message (FATAL_ERROR
+      "Unsupported CPack NSIS template: IS_DEFAULT_INSTALLDIR var marker missing")
+endif ()
+string (REPLACE "${grimvault_nsis_default_dir_var}"
+   "  Var IS_DEFAULT_INSTALLDIR\n  Var GRIMVAULT_PREV_UNINSTALLER\n  Var GRIMVAULT_PREV_INSTALLDIR"
+   grimvault_nsis_template "${grimvault_nsis_template}")
+
 set (grimvault_nsis_un_oninit [[
-!macro GrimVaultWaitForClose UN
-Function ${UN}GrimVaultWaitForClose
+; GrimVaultCheckDirLocked (dir -> "0" | "1")
+; Probes DirectML.dll, onnxruntime.dll, and grimvault.exe under `dir` for
+; exclusive write access via CreateFileW. Returns "1" if any existing binary
+; fails with ERROR_SHARING_VIOLATION (32) or ERROR_ACCESS_DENIED (5).
+;
+; Example:
+;   Push "C:\Users\runneradmin\AppData\Local\Programs\GrimVault"
+;   Call GrimVaultCheckDirLocked
+;   Pop $3  ; -> "1" when DirectML.dll is held open, "0" when all files are free
+!macro GrimVaultCheckDirLocked UN
+Function ${UN}GrimVaultCheckDirLocked
   Exch $R0
   Push $0
   Push $1
   Push $2
   Push $3
-  Push $4
+
+  StrCpy $3 0
+  StrCmp "$R0" "" gv_dir_done
+
+  StrCpy $1 "$R0\DirectML.dll"
+  IfFileExists "$1" 0 gv_dir_check_ort
+    System::Call 'kernel32::CreateFileW(w r1, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $2
+    IntCmp $0 -1 gv_dir_dml_err
+    StrCmp $0 0 gv_dir_check_ort
+      System::Call 'kernel32::CloseHandle(p r0)'
+      Goto gv_dir_check_ort
+    gv_dir_dml_err:
+    IntCmp $2 32 gv_dir_busy gv_dir_dml_denied gv_dir_dml_denied
+    gv_dir_dml_denied:
+    IntCmp $2 5 gv_dir_busy gv_dir_check_ort gv_dir_check_ort
+
+  gv_dir_check_ort:
+  StrCpy $1 "$R0\onnxruntime.dll"
+  IfFileExists "$1" 0 gv_dir_check_exe
+    System::Call 'kernel32::CreateFileW(w r1, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $2
+    IntCmp $0 -1 gv_dir_ort_err
+    StrCmp $0 0 gv_dir_check_exe
+      System::Call 'kernel32::CloseHandle(p r0)'
+      Goto gv_dir_check_exe
+    gv_dir_ort_err:
+    IntCmp $2 32 gv_dir_busy gv_dir_ort_denied gv_dir_ort_denied
+    gv_dir_ort_denied:
+    IntCmp $2 5 gv_dir_busy gv_dir_check_exe gv_dir_check_exe
+
+  gv_dir_check_exe:
+  StrCpy $1 "$R0\grimvault.exe"
+  IfFileExists "$1" 0 gv_dir_done
+    System::Call 'kernel32::CreateFileW(w r1, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $2
+    IntCmp $0 -1 gv_dir_exe_err
+    StrCmp $0 0 gv_dir_done
+      System::Call 'kernel32::CloseHandle(p r0)'
+      Goto gv_dir_done
+    gv_dir_exe_err:
+    IntCmp $2 32 gv_dir_busy gv_dir_exe_denied gv_dir_exe_denied
+    gv_dir_exe_denied:
+    IntCmp $2 5 gv_dir_busy gv_dir_done gv_dir_done
+
+  gv_dir_busy:
+  StrCpy $3 1
+
+  gv_dir_done:
+  StrCpy $R0 $3
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+  Exch $R0
+FunctionEnd
+!macroend
+!insertmacro GrimVaultCheckDirLocked ""
+!insertmacro GrimVaultCheckDirLocked "un."
+
+; GrimVaultWaitForClose (secondary_dir, primary_dir -> returns or Aborts)
+; Waits up to 15 seconds (30 x 500 ms) for Global\GrimVault.SingleInstance.v1
+; and both directories to be unlocked at the same time. Prompts Retry/Cancel
+; interactively (/SD IDCANCEL silently) and Aborts on cancel.
+;
+; Example:
+;   Push "C:\Users\runneradmin\Documents\GrimVault"
+;   Push "C:\Users\runneradmin\AppData\Local\Programs\GrimVault"
+;   Call GrimVaultWaitForClose
+;   ; -> returns once both dirs and mutex are free; Aborts (exit 2) if still held
+!macro GrimVaultWaitForClose UN
+Function ${UN}GrimVaultWaitForClose
+  Exch $R0
+  Exch
+  Exch $R1
+  Push $0
+  Push $1
+  Push $2
+  Push $3
 
   StrCpy $1 0
   gv_wait_loop:
@@ -356,54 +467,23 @@ Function ${UN}GrimVaultWaitForClose
     StrCpy $3 1
     Goto gv_wait_checked
   gv_wait_mutex_not_open:
-  IntCmp $2 5 gv_wait_busy gv_wait_check_files gv_wait_check_files
+  IntCmp $2 5 gv_wait_busy gv_wait_check_primary gv_wait_check_primary
 
   ; Even after the mutex closes, Windows may still be unmapping DLLs during
   ; process teardown (or a CLI/older process may hold them). Verify exclusive
-  ; write access to the core binaries if they already exist in the target dir.
-  gv_wait_check_files:
-  StrCmp "$R0" "" gv_wait_checked
+  ; write access in both the destination and any previous install directory.
+  gv_wait_check_primary:
+  Push "$R0"
+  Call ${UN}GrimVaultCheckDirLocked
+  Pop $3
+  StrCmp $3 1 gv_wait_checked
 
-  StrCpy $4 "$R0\DirectML.dll"
-  IfFileExists "$4" 0 gv_wait_check_ort
-    System::Call 'kernel32::CreateFileW(w r4, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
-    Pop $2
-    IntCmp $0 -1 gv_wait_directml_err
-    StrCmp $0 0 gv_wait_check_ort
-      System::Call 'kernel32::CloseHandle(p r0)'
-      Goto gv_wait_check_ort
-    gv_wait_directml_err:
-    IntCmp $2 32 gv_wait_busy gv_wait_directml_denied gv_wait_directml_denied
-    gv_wait_directml_denied:
-    IntCmp $2 5 gv_wait_busy gv_wait_check_ort gv_wait_check_ort
-
-  gv_wait_check_ort:
-  StrCpy $4 "$R0\onnxruntime.dll"
-  IfFileExists "$4" 0 gv_wait_check_exe
-    System::Call 'kernel32::CreateFileW(w r4, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
-    Pop $2
-    IntCmp $0 -1 gv_wait_ort_err
-    StrCmp $0 0 gv_wait_check_exe
-      System::Call 'kernel32::CloseHandle(p r0)'
-      Goto gv_wait_check_exe
-    gv_wait_ort_err:
-    IntCmp $2 32 gv_wait_busy gv_wait_ort_denied gv_wait_ort_denied
-    gv_wait_ort_denied:
-    IntCmp $2 5 gv_wait_busy gv_wait_check_exe gv_wait_check_exe
-
-  gv_wait_check_exe:
-  StrCpy $4 "$R0\grimvault.exe"
-  IfFileExists "$4" 0 gv_wait_checked
-    System::Call 'kernel32::CreateFileW(w r4, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
-    Pop $2
-    IntCmp $0 -1 gv_wait_exe_err
-    StrCmp $0 0 gv_wait_checked
-      System::Call 'kernel32::CloseHandle(p r0)'
-      Goto gv_wait_checked
-    gv_wait_exe_err:
-    IntCmp $2 32 gv_wait_busy gv_wait_exe_denied gv_wait_exe_denied
-    gv_wait_exe_denied:
-    IntCmp $2 5 gv_wait_busy gv_wait_checked gv_wait_checked
+  StrCmp "$R1" "" gv_wait_checked
+  StrCmp "$R1" "$R0" gv_wait_checked
+  Push "$R1"
+  Call ${UN}GrimVaultCheckDirLocked
+  Pop $3
+  Goto gv_wait_checked
 
   gv_wait_busy:
   StrCpy $3 1
@@ -427,16 +507,58 @@ Function ${UN}GrimVaultWaitForClose
   Goto gv_wait_loop
 
   gv_wait_done:
-  Pop $4
   Pop $3
   Pop $2
   Pop $1
   Pop $0
+  Pop $R1
   Pop $R0
 FunctionEnd
 !macroend
 !insertmacro GrimVaultWaitForClose ""
 !insertmacro GrimVaultWaitForClose "un."
+
+; GrimVaultRunPreinstall ()
+; Runs inside Section "-Core installation" once $INSTDIR is final. Checks both
+; $INSTDIR and $GRIMVAULT_PREV_INSTALLDIR before invoking any deferred previous
+; uninstaller so a lock at either path aborts without removing the working copy.
+;
+; Example:
+;   ; $GRIMVAULT_PREV_INSTALLDIR = "C:\Users\runneradmin\Documents\GrimVault"
+;   ; $INSTDIR = "C:\Users\runneradmin\AppData\Local\Programs\GrimVault"
+;   ; If $INSTDIR\DirectML.dll is held: Aborts (exit 2) before ExecWait runs,
+;   ; leaving Documents\GrimVault and its Uninstall registry key untouched.
+Function GrimVaultRunPreinstall
+  Push $2
+
+  Push "$GRIMVAULT_PREV_INSTALLDIR"
+  Push "$INSTDIR"
+  Call GrimVaultWaitForClose
+
+  StrCmp "$GRIMVAULT_PREV_UNINSTALLER" "" gv_preinst_done
+  IfFileExists "$GRIMVAULT_PREV_UNINSTALLER" 0 gv_preinst_done
+
+  ClearErrors
+  ExecWait '"$GRIMVAULT_PREV_UNINSTALLER" /S _?=$GRIMVAULT_PREV_INSTALLDIR' $2
+  IfErrors gv_uninst_failed
+  IntCmp $2 0 0 gv_uninst_failed gv_uninst_failed
+  ; _?=$GRIMVAULT_PREV_INSTALLDIR keeps the uninstaller in place so ExecWait
+  ; waits for it, which means it cannot delete itself while running.
+  Delete "$GRIMVAULT_PREV_UNINSTALLER"
+  RMDir "$GRIMVAULT_PREV_INSTALLDIR"
+  ; Recreate $INSTDIR in case an in-place previous uninstaller removed it
+  ; before @CPACK_NSIS_FULL_INSTALL@ extracts files.
+  SetOutPath "$INSTDIR"
+  Goto gv_preinst_done
+
+  gv_uninst_failed:
+  Pop $2
+  MessageBox MB_OK|MB_ICONSTOP "Uninstall failed." /SD IDOK
+  Abort
+
+  gv_preinst_done:
+  Pop $2
+FunctionEnd
 
 Function un.onInit
   SetShellVarContext current
@@ -454,6 +576,8 @@ set (grimvault_nsis_oninit [[
 Function .onInit
   SetShellVarContext current
   StrCpy $SV_ALLUSERS "JustMe"
+  StrCpy $GRIMVAULT_PREV_UNINSTALLER ""
+  StrCpy $GRIMVAULT_PREV_INSTALLDIR ""
 
   StrCpy $IS_DEFAULT_INSTALLDIR 0
   StrCmp "$INSTDIR" "@CPACK_NSIS_INSTALL_ROOT@\@CPACK_PACKAGE_INSTALL_DIRECTORY@" 0 +2
@@ -481,32 +605,16 @@ uninst_found:
     StrCpy $1 "@CPACK_NSIS_DISPLAY_NAME@"
   MessageBox MB_YESNOCANCEL|MB_ICONEXCLAMATION \
   "$1 is already installed. $\n$\nDo you want to uninstall the old version before installing the new one?" \
-  /SD IDYES IDYES uninst IDNO inst
+  /SD IDYES IDYES save_uninst IDNO inst
   Abort
 
-; Run the uninstaller
-uninst:
-  ClearErrors
+; Defer running the previous uninstaller until Section "-Core installation",
+; after $INSTDIR is finalized and GrimVaultWaitForClose verifies both paths.
+save_uninst:
   StrLen $2 "\@CPACK_NSIS_UNINSTALL_NAME@.exe"
   StrCpy $3 $0 -$2
-
-  ; Older GrimVault uninstallers (<= 2.1.2) do not wait for a running app and
-  ; silently skip locked DLLs like DirectML.dll. Wait before invoking them.
-  Push "$3"
-  Call GrimVaultWaitForClose
-
-  ExecWait '"$0" /S _?=$3' $2
-
-  IfErrors uninst_failed
-  IntCmp $2 0 0 uninst_failed uninst_failed
-  ; _?=$3 keeps the uninstaller in place so ExecWait waits for it, which means
-  ; it cannot delete itself while running. Clean it up now that it has exited.
-  Delete "$0"
-  RMDir "$3"
-  Goto inst
-uninst_failed:
-  MessageBox MB_OK|MB_ICONSTOP "Uninstall failed." /SD IDOK
-  Abort
+  StrCpy $GRIMVAULT_PREV_UNINSTALLER "$0"
+  StrCpy $GRIMVAULT_PREV_INSTALLDIR "$3"
 
 inst:
   ; Reads components status for registry

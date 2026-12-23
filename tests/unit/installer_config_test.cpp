@@ -14,6 +14,11 @@
 
 namespace {
 
+// Reads an entire text file into a string; returns empty if unreadable.
+//
+// Example:
+//   read_text ("C:/Temp/version.txt") -> "2.1.2\n"
+//   read_text ("C:/Temp/missing.txt") -> ""
 std::string read_text (const std::filesystem::path& path)
 {
    std::ifstream file { path };
@@ -26,6 +31,12 @@ std::string read_text (const std::filesystem::path& path)
    return buffer.str ();
 }
 
+// Extracts the quoted string value from `set(<var_name> "...")` in a generated
+// CPackConfig.cmake file while preserving escape pairs verbatim.
+//
+// Example:
+//   extract_cpack_set_block ("set(FOO \"a\\nb\")\n", "FOO") -> "a\\nb"
+//   extract_cpack_set_block ("set(BAR \"x\")\n", "FOO") -> ""
 std::string extract_cpack_set_block (const std::string& content, const std::string& var_name)
 {
    const std::string needle = "set(" + var_name + " \"";
@@ -54,6 +65,32 @@ std::string extract_cpack_set_block (const std::string& content, const std::stri
    }
 
    return result;
+}
+
+// Returns the inclusive substring [start_marker .. end_marker] inside `text`,
+// or empty when either marker is missing.
+//
+// Example:
+//   extract_block ("a\nFunction .onInit\n  x\nFunctionEnd\nb",
+//      "Function .onInit\n", "FunctionEnd")
+//   // -> "Function .onInit\n  x\nFunctionEnd"
+std::string extract_block (
+   const std::string& text,
+   const std::string& start_marker,
+   const std::string& end_marker
+)
+{
+   const auto start = text.find (start_marker);
+   if (start == std::string::npos) {
+      return {};
+   }
+
+   const auto end = text.find (end_marker, start);
+   if (end == std::string::npos) {
+      return {};
+   }
+
+   return text.substr (start, end - start + end_marker.size ());
 }
 
 }  // namespace
@@ -85,14 +122,46 @@ TEST (InstallerConfig, NsisTemplateWaitsForMutexAndLockedBinaries)
    EXPECT_EQ (tpl.find ("$DOCUMENTS"), std::string::npos);
    EXPECT_EQ (tpl.find ("UserInfo::GetAccountType"), std::string::npos);
 
-   // .onInit checks HKCU first, waits before running an older uninstaller,
-   // checks its exit code, and cleans up the leftover Uninstall.exe.
-   EXPECT_NE (tpl.find ("ReadRegStr $0 HKCU"), std::string::npos);
-   EXPECT_NE (tpl.find ("Call GrimVaultWaitForClose"), std::string::npos);
+   // Deferred previous-uninstaller state vars must be declared.
+   EXPECT_NE (tpl.find ("Var GRIMVAULT_PREV_UNINSTALLER"), std::string::npos);
+   EXPECT_NE (tpl.find ("Var GRIMVAULT_PREV_INSTALLDIR"), std::string::npos);
+
+   // .onInit discovers HKCU/HKLM UninstallString and saves it, but must NOT
+   // invoke ExecWait before $INSTDIR is finalized and both paths are checked.
+   const std::string on_init = extract_block (tpl, "Function .onInit\n", "FunctionEnd");
+   ASSERT_FALSE (on_init.empty ());
+   EXPECT_NE (on_init.find ("ReadRegStr $0 HKCU"), std::string::npos);
+   EXPECT_NE (on_init.find ("StrCpy $GRIMVAULT_PREV_UNINSTALLER \"$0\""), std::string::npos);
+   EXPECT_NE (on_init.find ("StrCpy $GRIMVAULT_PREV_INSTALLDIR \"$3\""), std::string::npos);
+   EXPECT_EQ (on_init.find ("ExecWait"), std::string::npos);
+
+   // GrimVaultRunPreinstall must wait on BOTH $GRIMVAULT_PREV_INSTALLDIR and
+   // $INSTDIR BEFORE running ExecWait on the previous uninstaller, then
+   // clean up Uninstall.exe and restore SetOutPath "$INSTDIR".
+   const std::string preinst = extract_block (
+      tpl, "Function GrimVaultRunPreinstall\n", "FunctionEnd");
+   ASSERT_FALSE (preinst.empty ());
+   const auto wait_pos = preinst.find ("Call GrimVaultWaitForClose");
+   const auto exec_pos = preinst.find (
+      "ExecWait '\"$GRIMVAULT_PREV_UNINSTALLER\" /S _?=$GRIMVAULT_PREV_INSTALLDIR' $2");
+   const auto delete_pos = preinst.find ("Delete \"$GRIMVAULT_PREV_UNINSTALLER\"");
+   const auto rmdir_pos = preinst.find ("RMDir \"$GRIMVAULT_PREV_INSTALLDIR\"");
+   const auto setout_pos = preinst.find ("SetOutPath \"$INSTDIR\"");
+
+   EXPECT_NE (preinst.find ("Push \"$GRIMVAULT_PREV_INSTALLDIR\""), std::string::npos);
+   EXPECT_NE (preinst.find ("Push \"$INSTDIR\""), std::string::npos);
+   ASSERT_NE (wait_pos, std::string::npos);
+   ASSERT_NE (exec_pos, std::string::npos);
+   ASSERT_NE (delete_pos, std::string::npos);
+   ASSERT_NE (rmdir_pos, std::string::npos);
+   ASSERT_NE (setout_pos, std::string::npos);
+   EXPECT_LT (wait_pos, exec_pos);
+   EXPECT_LT (exec_pos, delete_pos);
+   EXPECT_LT (delete_pos, rmdir_pos);
+   EXPECT_LT (rmdir_pos, setout_pos);
+
+   EXPECT_NE (tpl.find ("!insertmacro GrimVaultCheckDirLocked \"un.\""), std::string::npos);
    EXPECT_NE (tpl.find ("!insertmacro GrimVaultWaitForClose \"un.\""), std::string::npos);
-   EXPECT_NE (tpl.find ("ExecWait '\"$0\" /S _?=$3' $2"), std::string::npos);
-   EXPECT_NE (tpl.find ("Delete \"$0\""), std::string::npos);
-   EXPECT_NE (tpl.find ("RMDir \"$3\""), std::string::npos);
 }
 
 TEST (InstallerConfig, CPackConfigHasNoDoubleEscapedNsisPaths)
@@ -116,7 +185,7 @@ TEST (InstallerConfig, CPackConfigHasNoDoubleEscapedNsisPaths)
       "CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS"
    );
 
-   EXPECT_NE (preinstall.find ("Call GrimVaultWaitForClose"), std::string::npos);
+   EXPECT_NE (preinstall.find ("Call GrimVaultRunPreinstall"), std::string::npos);
    EXPECT_NE (uninstall.find ("Call un.GrimVaultWaitForClose"), std::string::npos);
 
    // With CPACK_VERBATIM_VARIABLES ON, four consecutive backslashes in

@@ -125,6 +125,42 @@ jobs:
                  Select-Object -First 1
               if (-not $installer) { throw 'CPack did not produce an unsigned installer.' }
 
+              $builtExe = Join-Path $build 'grimvault.exe'
+
+              # Guard test 1: refuse non-GitHub-hosted runner environments.
+              $savedRunnerEnv = $env:RUNNER_ENVIRONMENT
+              $env:RUNNER_ENVIRONMENT = 'local'
+              try {
+                 $guardOut = & pwsh -NoProfile -File tools\release\test-installer.ps1 `
+                    -Installer $installer.FullName -BuiltExecutable $builtExe 2>&1
+                 if ($LASTEXITCODE -eq 0 -or ($guardOut -join "`n") -notmatch 'Requires a disposable GitHub-hosted runner') {
+                    throw "Expected non-hosted refusal; exit=$LASTEXITCODE output=$($guardOut -join "`n")"
+                 }
+              } finally {
+                 $env:RUNNER_ENVIRONMENT = $savedRunnerEnv
+              }
+
+              # Guard test 2: refuse and preserve pre-existing Documents\GrimVault sentinel.
+              $docsGrimVault = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)) 'GrimVault'
+              $sentinel = Join-Path $docsGrimVault 'preexisting-sentinel.txt'
+              New-Item -ItemType Directory -Force $docsGrimVault | Out-Null
+              Set-Content -LiteralPath $sentinel -Value 'do-not-delete' -Encoding ascii
+              try {
+                 $sentinelOut = & pwsh -NoProfile -File tools\release\test-installer.ps1 `
+                    -Installer $installer.FullName -BuiltExecutable $builtExe 2>&1
+                 if ($LASTEXITCODE -eq 0 -or ($sentinelOut -join "`n") -notmatch 'Pre-existing GrimVault state found') {
+                    throw "Expected pre-existing state refusal; exit=$LASTEXITCODE output=$($sentinelOut -join "`n")"
+                 }
+                 if (-not (Test-Path $sentinel) -or (Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'do-not-delete') {
+                    throw 'Pre-existing Documents\GrimVault sentinel was altered or deleted.'
+                 }
+              } finally {
+                 Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+                 if ((Test-Path $docsGrimVault) -and @(Get-ChildItem -LiteralPath $docsGrimVault -Force).Count -eq 0) {
+                    Remove-Item -LiteralPath $docsGrimVault -Force -ErrorAction SilentlyContinue
+                 }
+              }
+
               tools\release\test-installer.ps1 `
                  -Installer $installer.FullName `
-                 -BuiltExecutable (Join-Path $build 'grimvault.exe')
+                 -BuiltExecutable $builtExe

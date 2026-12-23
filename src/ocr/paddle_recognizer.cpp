@@ -2,7 +2,6 @@
 #include <gv/core/logger.h>
 #include <gv/vision/directml_loader.h>
 
-#include <dml_provider_factory.h>
 #include <onnxruntime_cxx_api.h>
 
 #include <opencv2/dnn.hpp>
@@ -85,22 +84,7 @@ struct PaddleRecognizer::Impl
       Ort::SessionOptions options;
       options.SetGraphOptimizationLevel (GraphOptimizationLevel::ORT_ENABLE_ALL);
       if (gpu) {
-         auto directml_ready = vision::ensure_bundled_directml ();
-
-         if (!directml_ready.has_value ()) {
-            throw Ort::Exception (directml_ready.error ().message, ORT_FAIL);
-         }
-
-         options.DisableMemPattern ();
-         options.SetExecutionMode (ExecutionMode::ORT_SEQUENTIAL);
-         const OrtDmlApi* api = nullptr;
-         Ort::ThrowOnError (Ort::GetApi ().GetExecutionProviderApi (
-            "DML", ORT_API_VERSION, reinterpret_cast<const void**> (&api)));
-         OrtDmlDeviceOptions device {
-            .Preference = OrtDmlPerformancePreference::HighPerformance,
-            .Filter = OrtDmlDeviceFilter::Gpu,
-         };
-         Ort::ThrowOnError (api->SessionOptionsAppendExecutionProvider_DML2 (options, &device));
+         vision::enable_directml (options);
       }
 
       Session out;
