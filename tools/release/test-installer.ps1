@@ -284,6 +284,30 @@ function Assert-WorkingInstall {
    }
 }
 
+function Find-InstalledDir {
+   foreach ($dir in @($defaultInstallDir, $documentsInstallDir)) {
+      if (Test-Path (Join-Path $dir 'DirectML.dll')) {
+         return $dir
+      }
+   }
+   return $null
+}
+
+function Get-UninstallRegInfo {
+   foreach ($reg in $uninstallRegPaths) {
+      if (Test-Path $reg) {
+         $props = Get-ItemProperty -LiteralPath $reg -ErrorAction SilentlyContinue
+         if ($props -and $props.PSObject.Properties['UninstallString']) {
+            return [pscustomobject]@{
+               KeyPath         = $reg
+               UninstallString = $props.UninstallString
+            }
+         }
+      }
+   }
+   return $null
+}
+
 Write-Host '=== Downloading published 2.1.2 installer and verifying SHA-256 ==='
 Invoke-WebRequest -Uri $oldInstallerUrl -OutFile $oldInstaller
 $actualOldSha = Get-Sha256 $oldInstaller
@@ -301,16 +325,22 @@ try {
    Reset-GrimVaultState
    $r = Invoke-Installer $oldInstaller @('/S')
    Assert-True ($r.ExitCode -eq 0) "Baseline 2.1.2 clean install failed (exit $($r.ExitCode))"
-   Assert-True (Test-Path (Join-Path $defaultInstallDir 'DirectML.dll')) 'Baseline 2.1.2 missing DirectML.dll'
+   $oldDefaultDir = Find-InstalledDir
+   $oldRegInfo = Get-UninstallRegInfo
+   Write-Host "Published 2.1.2 default install landed in: $oldDefaultDir"
+   if ($oldRegInfo) {
+      Write-Host "Published 2.1.2 Uninstall registry: $($oldRegInfo.KeyPath) -> $($oldRegInfo.UninstallString)"
+   }
+   Assert-True ($null -ne $oldDefaultDir) 'Baseline 2.1.2 did not install DirectML.dll to LocalAppData or Documents'
 
-   $holder = Start-LockHolder -DllPath (Join-Path $defaultInstallDir 'DirectML.dll') `
+   $holder = Start-LockHolder -DllPath (Join-Path $oldDefaultDir 'DirectML.dll') `
       -HoldMutex -ReleaseAfterSeconds 0 -Tag 'baseline-212'
    try {
       # First confirm 2.1.2's Uninstall.exe silently skips locked DirectML.dll
       # while still reporting exit 0 and deleting the Uninstall registry entry.
-      $uninst212Exe = Join-Path $defaultInstallDir 'Uninstall.exe'
-      $uninst212 = Invoke-Installer $uninst212Exe @('/S', "_?=$defaultInstallDir")
-      $dmlStillLeftBehind = Test-Path (Join-Path $defaultInstallDir 'DirectML.dll')
+      $uninst212Exe = Join-Path $oldDefaultDir 'Uninstall.exe'
+      $uninst212 = Invoke-Installer $uninst212Exe @('/S', "_?=$oldDefaultDir")
+      $dmlStillLeftBehind = Test-Path (Join-Path $oldDefaultDir 'DirectML.dll')
       Write-Host "2.1.2 held-file uninstall: exit=$($uninst212.ExitCode) DirectML.dll_left_behind=$dmlStillLeftBehind"
       Assert-True ($uninst212.ExitCode -eq 0) "Expected 2.1.2 Uninstall.exe to report success (got $($uninst212.ExitCode))"
       Assert-True $dmlStillLeftBehind 'Expected 2.1.2 Uninstall.exe to leave locked DirectML.dll behind on disk'
@@ -324,7 +354,7 @@ try {
       $caught212Bug = ($reinstall212.ExitCode -ne 0) -or ($reinstall212.Seconds -lt 10.0)
       Assert-True $caught212Bug `
          "Expected 2.1.2 to fail or skip waiting when DirectML.dll is held (exit=$($reinstall212.ExitCode), elapsed=$($reinstall212.Seconds)s)"
-      $results['Case 0 (2.1.2 baseline fails held-file)'] = "PASS (uninstall exit=0 left DirectML.dll locked; reinstall exit=$($reinstall212.ExitCode) in $($reinstall212.Seconds)s without waiting)"
+      $results['Case 0 (2.1.2 baseline fails held-file)'] = "PASS (default dir=$oldDefaultDir; uninstall exit=0 left DirectML.dll locked; reinstall exit=$($reinstall212.ExitCode) in $($reinstall212.Seconds)s without waiting)"
    } finally {
       Stop-LockHolder $holder
    }
@@ -345,11 +375,11 @@ try {
    $results['Case 1 (Clean install + doctor)'] = "PASS (exit=0 in $($r1.Seconds)s, installed to $defaultInstallDir)"
 
    # ---------------------------------------------------------------------------
-   # Case 2a: 2.1.2 -> branch update (closed)
+   # Case 2a: 2.1.2 -> branch update (closed, in-place at LocalAppData\Programs\GrimVault)
    # ---------------------------------------------------------------------------
    Write-Host "`n=== Case 2a: Update from 2.1.2 (closed) ==="
    Reset-GrimVaultState
-   $r = Invoke-Installer $oldInstaller @('/S')
+   $r = Invoke-Installer $oldInstaller @('/S', "/D=$defaultInstallDir")
    Assert-True ($r.ExitCode -eq 0) "Case 2a 2.1.2 install failed (exit $($r.ExitCode))"
    Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $oldExeExpectedSha256 -Label 'Case 2a (pre-update 2.1.2)'
 
@@ -364,7 +394,7 @@ try {
    # ---------------------------------------------------------------------------
    Write-Host "`n=== Case 2b: Update from 2.1.2 (mutex + DirectML.dll released during wait) ==="
    Reset-GrimVaultState
-   $r = Invoke-Installer $oldInstaller @('/S')
+   $r = Invoke-Installer $oldInstaller @('/S', "/D=$defaultInstallDir")
    Assert-True ($r.ExitCode -eq 0) "Case 2b 2.1.2 install failed (exit $($r.ExitCode))"
 
    $holder = Start-LockHolder -DllPath (Join-Path $defaultInstallDir 'DirectML.dll') `
@@ -386,7 +416,7 @@ try {
    # ---------------------------------------------------------------------------
    Write-Host "`n=== Case 2c: Update from 2.1.2 (DirectML.dll only released during wait) ==="
    Reset-GrimVaultState
-   $r = Invoke-Installer $oldInstaller @('/S')
+   $r = Invoke-Installer $oldInstaller @('/S', "/D=$defaultInstallDir")
    Assert-True ($r.ExitCode -eq 0) "Case 2c 2.1.2 install failed (exit $($r.ExitCode))"
 
    $holder = Start-LockHolder -DllPath (Join-Path $defaultInstallDir 'DirectML.dll') `
@@ -412,10 +442,10 @@ try {
    Assert-True ($r.ExitCode -eq 0) "Case 3 2.1.2 Documents install failed (exit $($r.ExitCode))"
    Assert-True (Test-Path (Join-Path $documentsInstallDir 'grimvault.exe')) 'Case 3 2.1.2 missing in Documents\GrimVault'
 
-   # Simulate UAC per-user HKCU registration that 2.1.2 creates on non-elevated Windows hosts.
+   # Ensure HKCU Uninstall registration is exercised (matching UAC per-user hosts).
    $hklmWow = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\GrimVault'
    $hkcuUninst = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GrimVault'
-   if (Test-Path $hklmWow) {
+   if ((Test-Path $hklmWow) -and -not (Test-Path $hkcuUninst)) {
       New-Item -Path $hkcuUninst -Force | Out-Null
       $props = Get-ItemProperty -LiteralPath $hklmWow
       foreach ($p in $props.PSObject.Properties) {
@@ -452,7 +482,7 @@ try {
    # ---------------------------------------------------------------------------
    Write-Host "`n=== Case 4: Held file never released ==="
    Reset-GrimVaultState
-   $r = Invoke-Installer $oldInstaller @('/S')
+   $r = Invoke-Installer $oldInstaller @('/S', "/D=$defaultInstallDir")
    Assert-True ($r.ExitCode -eq 0) "Case 4 2.1.2 install failed (exit $($r.ExitCode))"
 
    $holder = Start-LockHolder -DllPath (Join-Path $defaultInstallDir 'DirectML.dll') `
