@@ -37,7 +37,7 @@ permissions:
    contents: write
 
 concurrency:
-   group: release-grimvault-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.target_env }}
+   group: release-grimvault-${{ github.event_name == 'release' && 'prod' || inputs.target_env }}
    cancel-in-progress: false
 
 env:
@@ -302,12 +302,13 @@ jobs:
            shell: bash
            run: |
               set -euo pipefail
-              installer=$(find artifacts -maxdepth 1 -name 'GrimVault-Setup-*.exe' -print -quit)
-              test -n "$installer"
-              aws s3 cp artifacts/ "s3://katforge-releases/$S3_PREFIX/$VERSION/" \
-                 --recursive --no-progress \
-                 --cache-control 'public, max-age=31536000, immutable'
-              echo "Direct download: https://releases.darkerdb.com/$S3_PREFIX/$VERSION/$(basename "$installer")"
+              python3 tools/release/publish_release.py \
+                 --bucket katforge-releases \
+                 --region us-west-2 \
+                 --target-env "$TARGET_ENV" \
+                 --channel "$CHANNEL" \
+                 --version "$VERSION" \
+                 --artifacts-dir artifacts
               if [ "$FLAG_UPDATE" != true ]; then
                  echo "Quiet release published: appcast feeds and latest download were left untouched."
               fi

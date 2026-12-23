@@ -1,5 +1,5 @@
 name: Flag release
-run-name: Flag ${{ inputs.version }} (${{ inputs.target_env }}, ${{ inputs.channel }})
+run-name: Flag ${{ inputs.version }} (${{ inputs.target_env }})
 
 on:
    workflow_dispatch:
@@ -14,18 +14,12 @@ on:
             default: qa
             type: choice
             options: [ dev, qa, prod ]
-         channel:
-            description: Target feed channel (stable also advances beta if older)
-            required: true
-            default: stable
-            type: choice
-            options: [ stable, beta ]
 
 permissions:
    contents: read
 
 concurrency:
-   group: flag-grimvault-${{ inputs.target_env }}
+   group: release-grimvault-${{ inputs.target_env }}
    cancel-in-progress: false
 
 jobs:
@@ -54,7 +48,6 @@ jobs:
               AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
               AWS_DEFAULT_REGION: us-west-2
               TARGET_ENV: ${{ inputs.target_env }}
-              CHANNEL: ${{ inputs.channel }}
               VERSION: ${{ inputs.version }}
            shell: bash
            run: |
@@ -63,6 +56,5 @@ jobs:
                  --bucket katforge-releases \
                  --region us-west-2 \
                  --target-env "$TARGET_ENV" \
-                 --channel "$CHANNEL" \
                  --version "$VERSION" \
                  --public-key 'zqNoGIvc3ZHM3bzq59W7hUkseoIODaMd/nsXn42sXRU='

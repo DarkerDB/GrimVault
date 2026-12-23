@@ -7,163 +7,36 @@ import base64
 import binascii
 from email.utils import formatdate
 from functools import cmp_to_key
-import hashlib
 import os
 from pathlib import Path
-import re
 import sys
 from urllib.parse import urlparse
 import xml.etree.ElementTree as ET
 
 from nacl.signing import SigningKey
 
+if __package__:
+   from .checksum import verify_checksum
+   from .winsparkle_version import (
+      PRERELEASE,
+      VERSION,
+      compare_versions,
+      is_prerelease,
+      split_version,
+   )
+else:
+   from checksum import verify_checksum
+   from winsparkle_version import (
+      PRERELEASE,
+      VERSION,
+      compare_versions,
+      is_prerelease,
+      split_version,
+   )
+
 
 SPARKLE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 RELEASE_HOST = "releases.darkerdb.com"
-VERSION = re.compile (
-   r"^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)(?:[.-]\d+)?)?(?:\+[0-9A-Za-z.-]+)?$"
-)
-PRERELEASE = re.compile (
-   r"-(?:alpha|beta|rc)(?:[.-]\d+)?(?:\+[0-9A-Za-z.-]+)?$"
-)
-
-
-def split_version (version: str) -> list [str]:
-   """Split a version string into WinSparkle components (number, period, string).
-
-   Mirrors WinSparkle's ``SplitVersionString`` in ``src/updatechecker.cpp``.
-
-      split_version ("2.1.3")      -> ["2", ".", "1", ".", "3"]
-      split_version ("2.1.3-rc.1") -> ["2", ".", "1", ".", "3", "-rc", ".", "1"]
-      split_version ("1.20rc3")    -> ["1", ".", "20", "rc", "3"]
-   """
-   if not version:
-      return []
-
-   parts: list [str] = []
-   current = version [0]
-   prev_type = _classify_char (version [0])
-
-   for ch in version [1:]:
-      new_type = _classify_char (ch)
-
-      if prev_type != new_type or prev_type == "period":
-         parts.append (current)
-         current = ch
-      else:
-         current += ch
-
-      prev_type = new_type
-
-   parts.append (current)
-   return parts
-
-
-def compare_versions (left: str, right: str) -> int:
-   """Compare two version strings using WinSparkle's exact precedence rules.
-
-   Returns ``-1`` when ``left < right``, ``0`` when equal, and ``1`` when
-   ``left > right``. Mirrors ``UpdateChecker::CompareVersions`` in WinSparkle.
-
-      compare_versions ("2.1.3",      "2.1.2")      ->  1
-      compare_versions ("2.1.3",      "2.1.3-rc.1") ->  1
-      compare_versions ("2.1.3-rc.1", "2.1.3")      -> -1
-      compare_versions ("2.1.3-rc.10","2.1.3-rc.2") ->  1
-      compare_versions ("2.1.2",      "2.1.2")      ->  0
-   """
-   parts_a = split_version (left)
-   parts_b = split_version (right)
-   common = min (len (parts_a), len (parts_b))
-
-   for index in range (common):
-      part_a = parts_a [index]
-      part_b = parts_b [index]
-      type_a = _classify_char (part_a [0])
-      type_b = _classify_char (part_b [0])
-
-      if type_a == type_b:
-         if type_a == "string":
-            if part_a != part_b:
-               return 1 if part_a > part_b else -1
-         elif type_a == "number":
-            num_a = int (part_a)
-            num_b = int (part_b)
-            if num_a != num_b:
-               return 1 if num_a > num_b else -1
-         continue
-
-      if type_a != "string" and type_b == "string":
-         return 1
-      if type_a == "string" and type_b != "string":
-         return -1
-
-      return 1 if type_a == "number" else -1
-
-   if len (parts_a) == len (parts_b):
-      return 0
-
-   if len (parts_a) > len (parts_b):
-      missing_type = _classify_char (parts_a [common] [0])
-      shorter_result = -1
-      longer_result = 1
-   else:
-      missing_type = _classify_char (parts_b [common] [0])
-      shorter_result = 1
-      longer_result = -1
-
-   if missing_type == "string":
-      return shorter_result
-
-   return longer_result
-
-
-def is_prerelease (version: str) -> bool:
-   """Whether a version string carries an alpha, beta, or rc prerelease tag.
-
-      is_prerelease ("2.1.3-rc.1") -> True
-      is_prerelease ("2.1.3")      -> False
-   """
-   return PRERELEASE.search (version) is not None
-
-
-def verify_checksum (installer: Path, checksum_file: Path) -> str:
-   """Verify ``installer`` against a ``<sha256>  <filename>`` file and return the hash.
-
-   Raises ``ValueError`` when the file is malformed, names a different file,
-   or does not match the installer bytes.
-
-      verify_checksum (Path ("GrimVault-Setup-prod-2.1.3.exe"),
-                       Path ("GrimVault-Setup-prod-2.1.3.exe.sha256"))
-      -> "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-   """
-   if not checksum_file.is_file ():
-      raise ValueError (f"checksum file does not exist: {checksum_file}")
-
-   raw_line = checksum_file.read_text (encoding="utf-8").strip ()
-   parts = raw_line.split ()
-
-   if len (parts) != 2:
-      raise ValueError (f"invalid checksum line in {checksum_file}")
-
-   expected_hash = parts [0].lower ()
-   expected_name = parts [1]
-
-   if not re.fullmatch (r"[0-9a-f]{64}", expected_hash):
-      raise ValueError (f"invalid sha256 digest in {checksum_file}")
-
-   if expected_name != installer.name:
-      raise ValueError (
-         f"checksum file targets {expected_name}, expected {installer.name}"
-      )
-
-   actual_hash = hashlib.sha256 (installer.read_bytes ()).hexdigest ().lower ()
-
-   if actual_hash != expected_hash:
-      raise ValueError (
-         f"checksum mismatch for {installer.name}: {actual_hash} != {expected_hash}"
-      )
-
-   return actual_hash
 
 
 def highest_version (channel: ET.Element) -> str | None:
@@ -210,7 +83,7 @@ def update_feed (
          output=Path ("appcast.xml"), public_key="<b64>",
          url="https://releases.darkerdb.com/grimvault/2.1.3/GrimVault-Setup-prod-2.1.3.exe",
          version="2.1.3",
-      ) -> True
+      ) -> True   # writes signed XML to appcast.xml with 2.1.3 as the first <item>
    """
    if not VERSION.fullmatch (version):
       raise ValueError (f"invalid release version: {version}")
@@ -310,20 +183,6 @@ def main (argv: list [str] | None = None) -> int:
       print (f"skipped {options.channel} appcast: existing feed is newer than {options.version}")
 
    return 0
-
-
-def _classify_char (ch: str) -> str:
-   """Classify one version character as ``period``, ``number``, or ``string``.
-
-      _classify_char (".") -> "period"
-      _classify_char ("7") -> "number"
-      _classify_char ("-") -> "string"
-   """
-   if ch == ".":
-      return "period"
-   if "0" <= ch <= "9":
-      return "number"
-   return "string"
 
 
 def _item_version (item: ET.Element) -> str | None:
