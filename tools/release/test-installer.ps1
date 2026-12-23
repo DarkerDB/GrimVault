@@ -47,6 +47,7 @@ New-Item -ItemType Directory -Force $workRoot | Out-Null
 
 $oldInstaller = Join-Path $workRoot 'GrimVault-Setup-prod-2.1.2.exe'
 $defaultInstallDir = Join-Path $env:LOCALAPPDATA 'Programs\GrimVault'
+$programDataInstallDir = Join-Path $env:ProgramData 'Programs\GrimVault'
 $documentsDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
 $documentsInstallDir = Join-Path $documentsDir 'GrimVault'
 $userDataDir = Join-Path $env:LOCALAPPDATA 'GrimVault'
@@ -78,7 +79,7 @@ function Reset-GrimVaultState {
          Remove-Item -LiteralPath $reg -Recurse -Force -ErrorAction SilentlyContinue
       }
    }
-   foreach ($dir in @($defaultInstallDir, $documentsInstallDir)) {
+   foreach ($dir in @($defaultInstallDir, $documentsInstallDir, $programDataInstallDir)) {
       if (Test-Path $dir) {
          Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
       }
@@ -284,8 +285,15 @@ function Assert-WorkingInstall {
    }
 }
 
-function Find-InstalledDir {
-   foreach ($dir in @($defaultInstallDir, $documentsInstallDir)) {
+function Find-InstalledDir ($RegInfo) {
+   if ($RegInfo -and $RegInfo.UninstallString) {
+      $uninstPath = $RegInfo.UninstallString.Trim().Trim('"')
+      $parent = Split-Path -Path $uninstPath -Parent
+      if ($parent -and (Test-Path (Join-Path $parent 'DirectML.dll'))) {
+         return $parent
+      }
+   }
+   foreach ($dir in @($defaultInstallDir, $documentsInstallDir, $programDataInstallDir)) {
       if (Test-Path (Join-Path $dir 'DirectML.dll')) {
          return $dir
       }
@@ -325,13 +333,13 @@ try {
    Reset-GrimVaultState
    $r = Invoke-Installer $oldInstaller @('/S')
    Assert-True ($r.ExitCode -eq 0) "Baseline 2.1.2 clean install failed (exit $($r.ExitCode))"
-   $oldDefaultDir = Find-InstalledDir
    $oldRegInfo = Get-UninstallRegInfo
+   $oldDefaultDir = Find-InstalledDir $oldRegInfo
    Write-Host "Published 2.1.2 default install landed in: $oldDefaultDir"
    if ($oldRegInfo) {
       Write-Host "Published 2.1.2 Uninstall registry: $($oldRegInfo.KeyPath) -> $($oldRegInfo.UninstallString)"
    }
-   Assert-True ($null -ne $oldDefaultDir) 'Baseline 2.1.2 did not install DirectML.dll to LocalAppData or Documents'
+   Assert-True ($null -ne $oldDefaultDir) 'Baseline 2.1.2 did not install DirectML.dll to any expected location'
 
    $holder = Start-LockHolder -DllPath (Join-Path $oldDefaultDir 'DirectML.dll') `
       -HoldMutex -ReleaseAfterSeconds 0 -Tag 'baseline-212'
@@ -368,6 +376,8 @@ try {
    Assert-True ($r1.ExitCode -eq 0) "Case 1 clean install failed (exit $($r1.ExitCode))"
    Assert-True (-not (Test-Path (Join-Path $documentsInstallDir 'grimvault.exe'))) `
       'Case 1 unexpectedly installed into Documents\GrimVault'
+   Assert-True (-not (Test-Path (Join-Path $programDataInstallDir 'grimvault.exe'))) `
+      'Case 1 unexpectedly installed into ProgramData\Programs\GrimVault'
    Assert-True (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\GrimVault') `
       'Case 1 did not write per-user HKCU Uninstall registry entry'
    Assert-WorkingInstall -InstallDir $defaultInstallDir -ExpectedExeSha256 $newExeExpectedSha256 `
