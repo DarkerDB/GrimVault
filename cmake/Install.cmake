@@ -495,11 +495,17 @@ uninst:
   Push "$3"
   Call GrimVaultWaitForClose
 
-  ExecWait '"$0" /S _?=$3'
+  ExecWait '"$0" /S _?=$3' $2
 
-  IfErrors uninst_failed inst
+  IfErrors uninst_failed
+  IntCmp $2 0 0 uninst_failed uninst_failed
+  ; _?=$3 keeps the uninstaller in place so ExecWait waits for it, which means
+  ; it cannot delete itself while running. Clean it up now that it has exited.
+  Delete "$0"
+  RMDir "$3"
+  Goto inst
 uninst_failed:
-  MessageBox MB_OK|MB_ICONSTOP "Uninstall failed."
+  MessageBox MB_OK|MB_ICONSTOP "Uninstall failed." /SD IDOK
   Abort
 
 inst:

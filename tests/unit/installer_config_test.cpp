@@ -85,10 +85,14 @@ TEST (InstallerConfig, NsisTemplateWaitsForMutexAndLockedBinaries)
    EXPECT_EQ (tpl.find ("$DOCUMENTS"), std::string::npos);
    EXPECT_EQ (tpl.find ("UserInfo::GetAccountType"), std::string::npos);
 
-   // .onInit checks HKCU first and waits before running an older uninstaller.
+   // .onInit checks HKCU first, waits before running an older uninstaller,
+   // checks its exit code, and cleans up the leftover Uninstall.exe.
    EXPECT_NE (tpl.find ("ReadRegStr $0 HKCU"), std::string::npos);
    EXPECT_NE (tpl.find ("Call GrimVaultWaitForClose"), std::string::npos);
    EXPECT_NE (tpl.find ("!insertmacro GrimVaultWaitForClose \"un.\""), std::string::npos);
+   EXPECT_NE (tpl.find ("ExecWait '\"$0\" /S _?=$3' $2"), std::string::npos);
+   EXPECT_NE (tpl.find ("Delete \"$0\""), std::string::npos);
+   EXPECT_NE (tpl.find ("RMDir \"$3\""), std::string::npos);
 }
 
 TEST (InstallerConfig, CPackConfigHasNoDoubleEscapedNsisPaths)
