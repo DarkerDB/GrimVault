@@ -1,0 +1,68 @@
+name: Flag release
+run-name: Flag ${{ inputs.version }} (${{ inputs.target_env }}, ${{ inputs.channel }})
+
+on:
+   workflow_dispatch:
+      inputs:
+         version:
+            description: Already-published SemVer to flag for auto-updaters, for example 2.1.3
+            required: true
+            type: string
+         target_env:
+            description: Target release environment
+            required: true
+            default: qa
+            type: choice
+            options: [ dev, qa, prod ]
+         channel:
+            description: Target feed channel (stable also advances beta if older)
+            required: true
+            default: stable
+            type: choice
+            options: [ stable, beta ]
+
+permissions:
+   contents: read
+
+concurrency:
+   group: flag-grimvault-${{ inputs.target_env }}
+   cancel-in-progress: false
+
+jobs:
+   flag:
+      name: Flag published release
+      runs-on: ubuntu-24.04
+      steps:
+         - uses: actions/checkout@v4
+
+         - uses: actions/setup-python@v5
+           with:
+              python-version: '3.12'
+
+         - name: Install release script dependencies
+           shell: bash
+           run: python3 -m pip install --disable-pip-version-check pynacl==1.5.0
+
+         - name: Test release scripts
+           shell: bash
+           run: python3 -m unittest tools/release/test_appcast.py
+
+         - name: Flag published release in feeds and latest download
+           env:
+              APPCAST_ED25519_PRIV: ${{ secrets.APPCAST_ED25519_PRIV }}
+              AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+              AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+              AWS_DEFAULT_REGION: us-west-2
+              TARGET_ENV: ${{ inputs.target_env }}
+              CHANNEL: ${{ inputs.channel }}
+              VERSION: ${{ inputs.version }}
+           shell: bash
+           run: |
+              set -euo pipefail
+              python3 tools/release/flag_release.py \
+                 --bucket katforge-releases \
+                 --region us-west-2 \
+                 --target-env "$TARGET_ENV" \
+                 --channel "$CHANNEL" \
+                 --version "$VERSION" \
+                 --public-key 'zqNoGIvc3ZHM3bzq59W7hUkseoIODaMd/nsXn42sXRU='
