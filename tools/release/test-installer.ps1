@@ -117,6 +117,8 @@ function Start-LockHolder {
    $readyFile = Join-Path $dir 'ready.txt'
    $stopFile = Join-Path $dir 'stop.txt'
    $releasedFile = Join-Path $dir 'released.txt'
+   $outFile = Join-Path $dir 'holder.out'
+   $errFile = Join-Path $dir 'holder.err'
    $scriptFile = Join-Path $dir 'hold.ps1'
 
    $scriptContent = @'
@@ -130,31 +132,30 @@ param (
    [string] $ReleasedFile
 )
 $ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @"
+
+$mutex = $null
+$mod = [IntPtr]::Zero
+$stream = $null
+$needNative = ($DllPath -and ($FileLockOnly -eq 0))
+if ($needNative) {
+   Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class GvLockHelper {
-   [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-   public static extern IntPtr CreateMutexW(IntPtr attr, bool initialOwner, string name);
-   [DllImport("kernel32.dll", SetLastError = true)]
-   public static extern bool ReleaseMutex(IntPtr h);
-   [DllImport("kernel32.dll", SetLastError = true)]
-   public static extern bool CloseHandle(IntPtr h);
    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
    public static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
    [DllImport("kernel32.dll", SetLastError = true)]
    public static extern bool FreeLibrary(IntPtr h);
 }
 "@
+}
 
-$mutex = [IntPtr]::Zero
-$mod = [IntPtr]::Zero
-$stream = $null
 try {
    if ($HoldMutex -ne 0) {
-      $mutex = [GvLockHelper]::CreateMutexW([IntPtr]::Zero, $true, 'Global\GrimVault.SingleInstance.v1')
-      if ($mutex -eq [IntPtr]::Zero) {
-         throw "CreateMutexW failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+      $createdNew = $false
+      $mutex = [System.Threading.Mutex]::new($true, 'Global\GrimVault.SingleInstance.v1', [ref]$createdNew)
+      if (-not $createdNew) {
+         throw 'Global\GrimVault.SingleInstance.v1 was already held before lock holder started'
       }
    }
    if ($DllPath) {
@@ -180,9 +181,9 @@ try {
 } finally {
    if ($stream) { $stream.Dispose() }
    if ($mod -ne [IntPtr]::Zero) { [void][GvLockHelper]::FreeLibrary($mod) }
-   if ($mutex -ne [IntPtr]::Zero) {
-      [void][GvLockHelper]::ReleaseMutex($mutex)
-      [void][GvLockHelper]::CloseHandle($mutex)
+   if ($mutex) {
+      try { $mutex.ReleaseMutex() } catch {}
+      $mutex.Dispose()
    }
    Set-Content -LiteralPath $ReleasedFile -Value ([DateTime]::UtcNow.ToString('o')) -Encoding ascii
 }
@@ -201,15 +202,21 @@ try {
       '-StopFile', $stopFile,
       '-ReleasedFile', $releasedFile
    )
-   $proc = Start-Process -FilePath 'pwsh' -ArgumentList $args -WindowStyle Hidden -PassThru
+   $psExe = (Get-Process -Id $PID).Path
+   $proc = Start-Process -FilePath $psExe -ArgumentList $args -WindowStyle Hidden `
+      -RedirectStandardOutput $outFile -RedirectStandardError $errFile -PassThru
 
-   $waitUntil = [DateTime]::UtcNow.AddSeconds(15)
+   $waitUntil = [DateTime]::UtcNow.AddSeconds(45)
    while (-not (Test-Path $readyFile)) {
       if ($proc.HasExited) {
-         throw "Lock holder exited early with code $($proc.ExitCode)"
+         $errText = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
+         $outText = (Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue)
+         throw "Lock holder exited early with code $($proc.ExitCode). stdout=$outText stderr=$errText"
       }
       if ([DateTime]::UtcNow -gt $waitUntil) {
-         throw 'Timed out waiting for lock holder to acquire locks'
+         $errText = (Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
+         $outText = (Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue)
+         throw "Timed out waiting for lock holder to acquire locks. stdout=$outText stderr=$errText"
       }
       Start-Sleep -Milliseconds 100
    }
