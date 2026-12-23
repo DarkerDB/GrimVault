@@ -178,59 +178,48 @@ set (grimvault_wv2_bootstrapper "${CMAKE_SOURCE_DIR}/tools/build/MicrosoftEdgeWe
 if (EXISTS "${grimvault_wv2_bootstrapper}")
    set (grimvault_wv2_staged "${grimvault_cpack_assets}/MicrosoftEdgeWebView2Setup.exe")
    file (COPY_FILE "${grimvault_wv2_bootstrapper}" "${grimvault_wv2_staged}" ONLY_IF_DIFFERENT)
-   string (REPLACE "/" "\\\\" grimvault_wv2_bootstrapper_nsis "${grimvault_wv2_staged}")
+   # CPACK_VERBATIM_VARIABLES is ON, so single backslashes in CMake values
+   # reach project.nsi verbatim without extra escaping.
+   string (REPLACE "/" "\\" grimvault_wv2_bootstrapper_nsis "${grimvault_wv2_staged}")
    set (CPACK_NSIS_EXTRA_INSTALL_COMMANDS "
       ClearErrors
-      ReadRegStr $0 HKLM 'SOFTWARE\\\\WOW6432Node\\\\Microsoft\\\\EdgeUpdate\\\\Clients\\\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' 'pv'
+      ReadRegStr $0 HKLM 'SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' 'pv'
       IfErrors 0 wv2_present
-      ReadRegStr $0 HKCU 'Software\\\\Microsoft\\\\EdgeUpdate\\\\Clients\\\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' 'pv'
+      ReadRegStr $0 HKCU 'Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' 'pv'
       IfErrors 0 wv2_present
       DetailPrint 'Installing WebView2 runtime...'
-      File '/oname=$TEMP\\\\MicrosoftEdgeWebView2Setup.exe' '${grimvault_wv2_bootstrapper_nsis}'
-      ExecWait '\"$TEMP\\\\MicrosoftEdgeWebView2Setup.exe\" /silent /install'
-      Delete '$TEMP\\\\MicrosoftEdgeWebView2Setup.exe'
+      File '/oname=$TEMP\\MicrosoftEdgeWebView2Setup.exe' '${grimvault_wv2_bootstrapper_nsis}'
+      ExecWait '\"$TEMP\\MicrosoftEdgeWebView2Setup.exe\" /silent /install'
+      Delete '$TEMP\\MicrosoftEdgeWebView2Setup.exe'
       wv2_present:
    ")
 else ()
    message (STATUS "WebView2 bootstrapper not present; installer will skip runtime check")
 endif ()
 
-# A running GrimVault holds every DLL this installer overwrites, and NSIS's
-# Abort/Retry/Ignore on a locked file lets Ignore produce a mixed-version
-# install. Before extracting anything, wait for the app's single-instance
-# mutex (main.cpp k_single_instance_mutex) to clear — the update path asks
-# the app to exit via WinSparkle's shutdown request, so this normally just
-# absorbs teardown time — and past ~15s ask the user to quit it.
+# A running GrimVault holds every DLL this installer overwrites (DirectML.dll
+# is extracted first alphabetically), and NSIS's Abort/Retry/Ignore on a locked
+# file lets Ignore leave a broken mixed-version install. Wait for both the
+# single-instance mutex and exclusive write access to the core binaries before
+# extracting or uninstalling — GrimVaultWaitForClose / un.GrimVaultWaitForClose
+# are injected into the local NSIS template below.
 set (CPACK_NSIS_EXTRA_PREINSTALL_COMMANDS "
-   StrCpy $1 0
-   gv_instance_wait:
-   System::Call 'kernel32::OpenMutex(i 0x00100000, i 0, t \"Global\\\\GrimVault.SingleInstance.v1\") p .r0'
-   StrCmp $0 0 gv_instance_gone
-   System::Call 'kernel32::CloseHandle(p r0)'
-   DetailPrint 'Waiting for GrimVault to close...'
-   IntOp $1 $1 + 1
-   IntCmp $1 30 gv_instance_prompt 0 gv_instance_prompt
-   Sleep 500
-   Goto gv_instance_wait
-   gv_instance_prompt:
-   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION 'GrimVault is still running. Quit it from the tray icon, then press Retry.' IDRETRY gv_instance_reset
-   Abort 'Installation cancelled: GrimVault is running.'
-   gv_instance_reset:
-   StrCpy $1 0
-   Goto gv_instance_wait
-   gv_instance_gone:
+   Push \"$INSTDIR\"
+   Call GrimVaultWaitForClose
 ")
 
 # CPack skips its Start Menu macro during silent installs. Create the canonical
 # shortcut after either install mode and overwrite any stock shortcut so its
 # target is always the root-level executable.
 string (APPEND CPACK_NSIS_EXTRA_INSTALL_COMMANDS "
-   CreateDirectory '$SMPROGRAMS\\\\GrimVault'
-   CreateShortCut '$SMPROGRAMS\\\\GrimVault\\\\GrimVault.lnk' '$INSTDIR\\\\grimvault.exe' '' '$INSTDIR\\\\grimvault.exe' 0
+   CreateDirectory '$SMPROGRAMS\\GrimVault'
+   CreateShortCut '$SMPROGRAMS\\GrimVault\\GrimVault.lnk' '$INSTDIR\\grimvault.exe' '' '$INSTDIR\\grimvault.exe' 0
 ")
 string (APPEND CPACK_NSIS_EXTRA_UNINSTALL_COMMANDS "
-   Delete '$SMPROGRAMS\\\\GrimVault\\\\GrimVault.lnk'
-   RMDir '$SMPROGRAMS\\\\GrimVault'
+   Push \"$INSTDIR\"
+   Call un.GrimVaultWaitForClose
+   Delete '$SMPROGRAMS\\GrimVault\\GrimVault.lnk'
+   RMDir '$SMPROGRAMS\\GrimVault'
 ")
 
 # ---- Required payload ----
@@ -278,10 +267,34 @@ if (EXISTS "${grimvault_icon_ico}")
    set (CPACK_NSIS_MUI_UNIICON            "${grimvault_icon_staged}")
 endif ()
 
-# CPack's stock NSIS template hard-codes an administrator manifest and exposes
-# no supported version-resource fields. Generate a local derivative so the
-# installer is truly per-user and carries the same GrimVault identity as the
-# application. CPack searches CMAKE_MODULE_PATH before its built-in templates.
+# CPack's stock NSIS template hard-codes an administrator manifest, exposes no
+# version-resource fields, hijacks per-user installs into $DOCUMENTS, and only
+# checks HKLM for UninstallString. Generate a local derivative so the installer
+# is strictly per-user ($LOCALAPPDATA\Programs\GrimVault, HKCU), carries the
+# same GrimVault identity as the application, and waits for running instances
+# and locked binaries before uninstalling or extracting files. CPack searches
+# CMAKE_MODULE_PATH before its built-in templates.
+function (grimvault_replace_nsis_block text start_marker end_marker replacement out_var)
+   string (FIND "${text}" "${start_marker}" start_pos)
+   if (start_pos EQUAL -1)
+      message (FATAL_ERROR
+         "Unsupported CPack NSIS template: marker missing: ${start_marker}")
+   endif ()
+
+   string (SUBSTRING "${text}" ${start_pos} -1 tail)
+   string (FIND "${tail}" "${end_marker}" end_rel)
+   if (end_rel EQUAL -1)
+      message (FATAL_ERROR
+         "Unsupported CPack NSIS template: closing marker missing: ${end_marker}")
+   endif ()
+
+   string (LENGTH "${end_marker}" end_len)
+   math (EXPR after_pos "${start_pos} + ${end_rel} + ${end_len}")
+   string (SUBSTRING "${text}" 0 ${start_pos} prefix)
+   string (SUBSTRING "${text}" ${after_pos} -1 suffix)
+   set (${out_var} "${prefix}${replacement}${suffix}" PARENT_SCOPE)
+endfunction ()
+
 set (grimvault_nsis_template_source
    "${CMAKE_ROOT}/Modules/Internal/CPack/NSIS.template.in")
 set (grimvault_nsis_template_dir "${CMAKE_BINARY_DIR}/cpack-templates")
@@ -307,6 +320,205 @@ string (CONCAT grimvault_nsis_identity
    "  VIAddVersionKey /LANG=1033 \"ProductVersion\" \"${GRIMVAULT_DISPLAY_VERSION}\"")
 string (REPLACE "${grimvault_nsis_admin}" "${grimvault_nsis_identity}"
    grimvault_nsis_template "${grimvault_nsis_template}")
+
+set (grimvault_nsis_userinfo
+   "  ; for UserInfo::GetName and UserInfo::GetAccountType\n  ReserveFile /plugin 'UserInfo.dll'")
+string (FIND "${grimvault_nsis_template}" "${grimvault_nsis_userinfo}"
+   grimvault_nsis_userinfo_offset)
+if (grimvault_nsis_userinfo_offset EQUAL -1)
+   message (FATAL_ERROR
+      "Unsupported CPack NSIS template: UserInfo plugin marker missing")
+endif ()
+string (REPLACE "${grimvault_nsis_userinfo}"
+   "  ; for System::Call in GrimVaultWaitForClose\n  ReserveFile /plugin 'System.dll'"
+   grimvault_nsis_template "${grimvault_nsis_template}")
+
+set (grimvault_nsis_un_oninit [[
+!macro GrimVaultWaitForClose UN
+Function ${UN}GrimVaultWaitForClose
+  Exch $R0
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+
+  StrCpy $1 0
+  gv_wait_loop:
+  StrCpy $3 0
+
+  ; Check the app's single-instance mutex. ERROR_ACCESS_DENIED (5) means
+  ; another or elevated instance still owns it.
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Global\GrimVault.SingleInstance.v1") p .r0 ?e'
+  Pop $2
+  StrCmp $0 0 gv_wait_mutex_not_open
+    System::Call 'kernel32::CloseHandle(p r0)'
+    StrCpy $3 1
+    Goto gv_wait_checked
+  gv_wait_mutex_not_open:
+  IntCmp $2 5 gv_wait_busy gv_wait_check_files gv_wait_check_files
+
+  ; Even after the mutex closes, Windows may still be unmapping DLLs during
+  ; process teardown (or a CLI/older process may hold them). Verify exclusive
+  ; write access to the core binaries if they already exist in the target dir.
+  gv_wait_check_files:
+  StrCmp "$R0" "" gv_wait_checked
+
+  StrCpy $4 "$R0\DirectML.dll"
+  IfFileExists "$4" 0 gv_wait_check_ort
+    System::Call 'kernel32::CreateFileW(w r4, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $2
+    IntCmp $0 -1 gv_wait_directml_err
+    StrCmp $0 0 gv_wait_check_ort
+      System::Call 'kernel32::CloseHandle(p r0)'
+      Goto gv_wait_check_ort
+    gv_wait_directml_err:
+    IntCmp $2 32 gv_wait_busy gv_wait_directml_denied gv_wait_directml_denied
+    gv_wait_directml_denied:
+    IntCmp $2 5 gv_wait_busy gv_wait_check_ort gv_wait_check_ort
+
+  gv_wait_check_ort:
+  StrCpy $4 "$R0\onnxruntime.dll"
+  IfFileExists "$4" 0 gv_wait_check_exe
+    System::Call 'kernel32::CreateFileW(w r4, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $2
+    IntCmp $0 -1 gv_wait_ort_err
+    StrCmp $0 0 gv_wait_check_exe
+      System::Call 'kernel32::CloseHandle(p r0)'
+      Goto gv_wait_check_exe
+    gv_wait_ort_err:
+    IntCmp $2 32 gv_wait_busy gv_wait_ort_denied gv_wait_ort_denied
+    gv_wait_ort_denied:
+    IntCmp $2 5 gv_wait_busy gv_wait_check_exe gv_wait_check_exe
+
+  gv_wait_check_exe:
+  StrCpy $4 "$R0\grimvault.exe"
+  IfFileExists "$4" 0 gv_wait_checked
+    System::Call 'kernel32::CreateFileW(w r4, i 0x40000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $2
+    IntCmp $0 -1 gv_wait_exe_err
+    StrCmp $0 0 gv_wait_checked
+      System::Call 'kernel32::CloseHandle(p r0)'
+      Goto gv_wait_checked
+    gv_wait_exe_err:
+    IntCmp $2 32 gv_wait_busy gv_wait_exe_denied gv_wait_exe_denied
+    gv_wait_exe_denied:
+    IntCmp $2 5 gv_wait_busy gv_wait_checked gv_wait_checked
+
+  gv_wait_busy:
+  StrCpy $3 1
+
+  gv_wait_checked:
+  StrCmp $3 0 gv_wait_done
+  DetailPrint "Waiting for GrimVault to close..."
+  IntOp $1 $1 + 1
+  IntCmp $1 30 gv_wait_prompt 0 gv_wait_prompt
+  Sleep 500
+  Goto gv_wait_loop
+
+  gv_wait_prompt:
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \
+    "GrimVault is still running or its files are in use. Quit GrimVault from the tray icon (or Task Manager), then press Retry." \
+    /SD IDCANCEL IDRETRY gv_wait_reset
+  Abort "Cancelled: GrimVault is still running."
+
+  gv_wait_reset:
+  StrCpy $1 0
+  Goto gv_wait_loop
+
+  gv_wait_done:
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+  Pop $R0
+FunctionEnd
+!macroend
+!insertmacro GrimVaultWaitForClose ""
+!insertmacro GrimVaultWaitForClose "un."
+
+Function un.onInit
+  SetShellVarContext current
+FunctionEnd]])
+
+grimvault_replace_nsis_block (
+   "${grimvault_nsis_template}"
+   "Function un.onInit\n"
+   "FunctionEnd"
+   "${grimvault_nsis_un_oninit}"
+   grimvault_nsis_template
+)
+
+set (grimvault_nsis_oninit [[
+Function .onInit
+  SetShellVarContext current
+  StrCpy $SV_ALLUSERS "JustMe"
+
+  StrCpy $IS_DEFAULT_INSTALLDIR 0
+  StrCmp "$INSTDIR" "@CPACK_NSIS_INSTALL_ROOT@\@CPACK_PACKAGE_INSTALL_DIRECTORY@" 0 +2
+    StrCpy $IS_DEFAULT_INSTALLDIR 1
+
+  StrCmp "@CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL@" "ON" 0 inst
+
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\@CPACK_PACKAGE_INSTALL_REGISTRY_KEY@" "UninstallString"
+  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\@CPACK_PACKAGE_INSTALL_REGISTRY_KEY@" "DisplayName"
+  StrCmp $0 "" 0 uninst_found
+  ReadRegStr $0 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\@CPACK_PACKAGE_INSTALL_REGISTRY_KEY@" "UninstallString"
+  ReadRegStr $1 HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\@CPACK_PACKAGE_INSTALL_REGISTRY_KEY@" "DisplayName"
+  StrCmp $0 "" inst
+
+uninst_found:
+  StrCpy $2 $0 1 0
+  StrCmp $2 "$\"" 0 +2
+  StrCpy $0 $0 "" 1
+  StrCpy $2 $0 1 -1
+  StrCmp $2 "$\"" 0 +2
+  StrCpy $0 $0 -1
+  IfFileExists "$0" 0 inst
+
+  StrCmp $1 "" 0 +2
+    StrCpy $1 "@CPACK_NSIS_DISPLAY_NAME@"
+  MessageBox MB_YESNOCANCEL|MB_ICONEXCLAMATION \
+  "$1 is already installed. $\n$\nDo you want to uninstall the old version before installing the new one?" \
+  /SD IDYES IDYES uninst IDNO inst
+  Abort
+
+; Run the uninstaller
+uninst:
+  ClearErrors
+  StrLen $2 "\@CPACK_NSIS_UNINSTALL_NAME@.exe"
+  StrCpy $3 $0 -$2
+
+  ; Older GrimVault uninstallers (<= 2.1.2) do not wait for a running app and
+  ; silently skip locked DLLs like DirectML.dll. Wait before invoking them.
+  Push "$3"
+  Call GrimVaultWaitForClose
+
+  ExecWait '"$0" /S _?=$3'
+
+  IfErrors uninst_failed inst
+uninst_failed:
+  MessageBox MB_OK|MB_ICONSTOP "Uninstall failed."
+  Abort
+
+inst:
+  ; Reads components status for registry
+  !insertmacro SectionList "InitSection"
+
+  StrCmp "@CPACK_NSIS_MODIFY_PATH@" "ON" 0 noOptionsPage
+    !insertmacro MUI_INSTALLOPTIONS_EXTRACT "NSIS.InstallOptions.ini"
+
+  noOptionsPage:
+FunctionEnd]])
+
+grimvault_replace_nsis_block (
+   "${grimvault_nsis_template}"
+   "Function .onInit\n"
+   "FunctionEnd"
+   "${grimvault_nsis_oninit}"
+   grimvault_nsis_template
+)
 
 file (MAKE_DIRECTORY "${grimvault_nsis_template_dir}")
 file (WRITE "${grimvault_nsis_template_dir}/NSIS.template.in"
