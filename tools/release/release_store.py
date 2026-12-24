@@ -10,6 +10,11 @@ import shutil
 import subprocess
 from typing import Protocol
 
+if __package__:
+   from .winsparkle_version import VERSION
+else:
+   from winsparkle_version import VERSION
+
 
 NOT_FOUND_PATTERN = re.compile (r"\(404\)|Not Found|NoSuchKey")
 PRECONDITION_FAILED_PATTERN = re.compile (r"\(412\)|PreconditionFailed")
@@ -104,6 +109,9 @@ class ReleaseManifest:
       missing = [name for name in required if not isinstance (data.get (name), str) or not data [name]]
       if missing:
          raise ValueError (f"release.json missing required fields: {', '.join (missing)}")
+
+      if not VERSION.fullmatch (data ["version"]):
+         raise ValueError (f"invalid version in release.json: {data ['version']}")
 
       if data ["channel"] not in ("stable", "beta"):
          raise ValueError (f"invalid channel in release.json: {data ['channel']}")

@@ -1,11 +1,11 @@
 name: Flag release
-run-name: Flag ${{ inputs.version }} (${{ inputs.target_env }})
+run-name: Flag ${{ inputs.version }} (${{ inputs.target_env }}, ${{ inputs.rollout }})
 
 on:
    workflow_dispatch:
       inputs:
          version:
-            description: Already-published SemVer to flag for auto-updaters, for example 2.1.3
+            description: Already-published SemVer to promote, for example 2.1.3
             required: true
             type: string
          target_env:
@@ -14,6 +14,12 @@ on:
             default: qa
             type: choice
             options: [ dev, qa, prod ]
+         rollout:
+            description: Who gets this version (website updates grimvault/latest/ only and requires prod + stable; choose everyone for QA or beta feeds)
+            required: true
+            default: website
+            type: choice
+            options: [ website, everyone ]
 
 permissions:
    contents: read
@@ -35,19 +41,20 @@ jobs:
 
          - name: Install release script dependencies
            shell: bash
-           run: python3 -m pip install --disable-pip-version-check pynacl==1.5.0
+           run: python3 -m pip install --disable-pip-version-check pynacl==1.5.0 pyyaml==6.0.2
 
          - name: Test release scripts
            shell: bash
            run: python3 -m unittest tools/release/test_appcast.py
 
-         - name: Flag published release in feeds and latest download
+         - name: Promote published release
            env:
               APPCAST_ED25519_PRIV: ${{ secrets.APPCAST_ED25519_PRIV }}
               AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
               AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
               AWS_DEFAULT_REGION: us-west-2
               TARGET_ENV: ${{ inputs.target_env }}
+              ROLLOUT: ${{ inputs.rollout }}
               VERSION: ${{ inputs.version }}
            shell: bash
            run: |
@@ -56,5 +63,6 @@ jobs:
                  --bucket katforge-releases \
                  --region us-west-2 \
                  --target-env "$TARGET_ENV" \
+                 --rollout "$ROLLOUT" \
                  --version "$VERSION" \
                  --public-key 'zqNoGIvc3ZHM3bzq59W7hUkseoIODaMd/nsXn42sXRU='
