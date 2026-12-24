@@ -1,0 +1,335 @@
+"""Flag an already-published GrimVault release in WinSparkle feeds and latest/."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+from pathlib import Path
+import sys
+import tempfile
+
+if __package__:
+   from .appcast import update_feed
+   from .checksum import verify_checksum
+   from .release_store import (
+      LocalStore,
+      ReleaseManifest,
+      ReleaseStore,
+      S3Store,
+      resolve_prefix,
+   )
+   from .winsparkle_version import VERSION, is_prerelease
+else:
+   from appcast import update_feed
+   from checksum import verify_checksum
+   from release_store import (
+      LocalStore,
+      ReleaseManifest,
+      ReleaseStore,
+      S3Store,
+      resolve_prefix,
+   )
+   from winsparkle_version import VERSION, is_prerelease
+
+
+PUBLIC_KEY_DEFAULT = "zqNoGIvc3ZHM3bzq59W7hUkseoIODaMd/nsXn42sXRU="
+
+
+@dataclass
+class FlagResult:
+   """Summary of which release artifacts and feeds ``flag_release`` updated.
+
+   JSON representation:
+      {
+         "version": "2.1.3",
+         "channel": "stable",
+         "installer_url": "https://releases.darkerdb.com/grimvault/2.1.3/GrimVault-Setup-prod-2.1.3.exe",
+         "sha256": "1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0",
+         "updated_feeds": [
+            "grimvault/appcast.xml",
+            "grimvault/appcast-beta.xml"
+         ],
+         "skipped_feeds": [],
+         "updated_latest": true
+      }
+   """
+
+   version: str
+   channel: str
+   installer_url: str
+   sha256: str
+   updated_feeds: list [str] = field (default_factory=list)
+   skipped_feeds: list [str] = field (default_factory=list)
+   updated_latest: bool = False
+
+
+def flag_release (
+   *,
+   store: ReleaseStore,
+   target_env: str,
+   raw_version: str,
+   channel: str | None = None,
+   public_key: str = PUBLIC_KEY_DEFAULT,
+) -> FlagResult:
+   """Flag an already-published GrimVault installer for auto-updaters.
+
+   Reads the immutable ``release.json`` published alongside the installer to
+   verify the baked update channel (deriving it when ``channel`` is omitted, or
+   rejecting ``channel != manifest.channel`` before any write). Verifies the
+   downloaded installer against both ``.sha256`` and ``release.json``, updates
+   the channel feed (failing on any downgrade), advances ``appcast-beta.xml``
+   when flagging ``stable`` (skipping if beta is already newer), and updates
+   ``grimvault/latest/`` for ``prod`` + ``stable``.
+
+      flag_release (
+         store=LocalStore (Path ("/tmp/store")),
+         target_env="prod",
+         raw_version="2.1.3",
+         public_key="<b64>",
+      )
+      -> {
+            "version": "2.1.3",
+            "channel": "stable",
+            "installer_url": "https://releases.darkerdb.com/grimvault/2.1.3/GrimVault-Setup-prod-2.1.3.exe",
+            "sha256": "1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0",
+            "updated_feeds": [
+               "grimvault/appcast.xml",
+               "grimvault/appcast-beta.xml"
+            ],
+            "skipped_feeds": [],
+            "updated_latest": true
+         }
+   """
+   prefix = resolve_prefix (target_env)
+   version = raw_version.removeprefix ("v")
+
+   if not VERSION.fullmatch (version):
+      raise ValueError (f"invalid release version: {raw_version}")
+
+   if channel is not None and channel not in ("stable", "beta"):
+      raise ValueError (f"unknown release channel: {channel}")
+
+   installer_name = f"GrimVault-Setup-{target_env}-{version}.exe"
+   installer_key = f"{prefix}/{version}/{installer_name}"
+   checksum_key = f"{installer_key}.sha256"
+   manifest_key = f"{prefix}/{version}/release.json"
+   installer_url = f"https://releases.darkerdb.com/{installer_key}"
+
+   with tempfile.TemporaryDirectory (prefix="grimvault-flag-") as raw_dir:
+      work = Path (raw_dir)
+      manifest_path = work / "release.json"
+      installer_path = work / installer_name
+      checksum_path = work / f"{installer_name}.sha256"
+
+      store.download (manifest_key, manifest_path)
+      manifest = ReleaseManifest.from_json (manifest_path.read_text (encoding="utf-8"))
+
+      if manifest.version != version:
+         raise ValueError (
+            f"release.json version {manifest.version} does not match requested {version}"
+         )
+      if manifest.target_env != target_env:
+         raise ValueError (
+            f"release.json target_env {manifest.target_env} does not match requested {target_env}"
+         )
+      if manifest.installer != installer_name:
+         raise ValueError (
+            f"release.json installer {manifest.installer} does not match {installer_name}"
+         )
+
+      effective_channel = manifest.channel
+      if channel is not None and channel != effective_channel:
+         raise ValueError (
+            f"published build {version} was built for {effective_channel} channel, "
+            f"cannot flag as {channel}"
+         )
+
+      if effective_channel == "stable" and is_prerelease (version):
+         raise ValueError (f"prerelease version {version} cannot ship on the stable channel")
+
+      store.download (installer_key, installer_path)
+      store.download (checksum_key, checksum_path)
+      digest = verify_checksum (installer_path, checksum_path)
+
+      if digest != manifest.sha256:
+         raise ValueError (
+            f"checksum mismatch against release.json for {installer_name}: "
+            f"{digest} != {manifest.sha256}"
+         )
+
+      result = FlagResult (
+         version=version,
+         channel=effective_channel,
+         installer_url=installer_url,
+         sha256=digest,
+      )
+
+      primary_feed = "appcast-beta.xml" if effective_channel == "beta" else "appcast.xml"
+      _promote_feed (
+         store=store,
+         work=work,
+         feed_key=f"{prefix}/{primary_feed}",
+         channel_name=effective_channel,
+         installer_path=installer_path,
+         public_key=public_key,
+         installer_url=installer_url,
+         version=version,
+         skip_if_older=False,
+         result=result,
+      )
+
+      if effective_channel == "stable":
+         _promote_feed (
+            store=store,
+            work=work,
+            feed_key=f"{prefix}/appcast-beta.xml",
+            channel_name="beta",
+            installer_path=installer_path,
+            public_key=public_key,
+            installer_url=installer_url,
+            version=version,
+            skip_if_older=True,
+            result=result,
+         )
+
+      if target_env == "prod" and effective_channel == "stable":
+         latest_sha_path = work / "latest.sha256"
+         latest_sha_path.write_text (f"{digest}  GrimVault-Setup.exe\n", encoding="utf-8")
+
+         store.upload (
+            installer_path,
+            "grimvault/latest/GrimVault-Setup.exe",
+            cache_control="no-store, max-age=0",
+            content_type="application/vnd.microsoft.portable-executable",
+         )
+         store.upload (
+            latest_sha_path,
+            "grimvault/latest/GrimVault-Setup.exe.sha256",
+            cache_control="no-store, max-age=0",
+            content_type="text/plain; charset=utf-8",
+         )
+         result.updated_latest = True
+
+      return result
+
+
+def main (argv: list [str] | None = None) -> int:
+   """CLI entry point for flagging an already-published GrimVault release.
+
+   Prints updated and skipped feeds plus ``latest`` status, returning ``0`` on
+   success and ``1`` on validation, channel, checksum, signing, or storage errors.
+   """
+   options = _parse_args (argv)
+   store: ReleaseStore
+
+   if options.local_store is not None:
+      store = LocalStore (options.local_store)
+   else:
+      store = S3Store (options.bucket, options.region)
+
+   result = flag_release (
+      store=store,
+      target_env=options.target_env,
+      raw_version=options.version,
+      channel=options.channel,
+      public_key=options.public_key,
+   )
+
+   print (f"flagged GrimVault {result.version} ({result.channel}, {result.installer_url})")
+   for feed in result.updated_feeds:
+      print (f"  updated feed: {feed}")
+   for feed in result.skipped_feeds:
+      print (f"  skipped feed (already newer): {feed}")
+   if result.updated_latest:
+      print ("  updated latest: grimvault/latest/GrimVault-Setup.exe")
+
+   return 0
+
+
+def _promote_feed (
+   *,
+   store: ReleaseStore,
+   work: Path,
+   feed_key: str,
+   channel_name: str,
+   installer_path: Path,
+   public_key: str,
+   installer_url: str,
+   version: str,
+   skip_if_older: bool,
+   result: FlagResult,
+) -> None:
+   """Fetch, update, and upload a single appcast feed inside ``store``.
+
+   Mutates ``result`` in place, appending ``feed_key`` to ``updated_feeds`` when
+   the feed is written or to ``skipped_feeds`` when skipped via ``skip_if_older``.
+
+      # Before (flagging 2.1.4 stable while beta is at 2.2.0-rc.1):
+      #   result = {
+      #      "version": "2.1.4", "channel": "stable",
+      #      "installer_url": "https://releases.darkerdb.com/grimvault/2.1.4/GrimVault-Setup-prod-2.1.4.exe",
+      #      "sha256": "cceb56a4083566e9eed0e2c6a36ca352ab6eb951e19347d3358390ee5b2016cc",
+      #      "updated_feeds": ["grimvault/appcast.xml"],
+      #      "skipped_feeds": [], "updated_latest": false
+      #   }
+      _promote_feed (..., feed_key="grimvault/appcast-beta.xml", skip_if_older=True, result=result)
+      # After:
+      #   result = {
+      #      "version": "2.1.4", "channel": "stable",
+      #      "installer_url": "https://releases.darkerdb.com/grimvault/2.1.4/GrimVault-Setup-prod-2.1.4.exe",
+      #      "sha256": "cceb56a4083566e9eed0e2c6a36ca352ab6eb951e19347d3358390ee5b2016cc",
+      #      "updated_feeds": ["grimvault/appcast.xml"],
+      #      "skipped_feeds": ["grimvault/appcast-beta.xml"], "updated_latest": false
+      #   }
+   """
+   safe_name = feed_key.replace ("/", "_")
+   existing_path = work / f"old_{safe_name}"
+   output_path = work / f"new_{safe_name}"
+
+   store.download_optional (feed_key, existing_path)
+   wrote = update_feed (
+      channel_name=channel_name,
+      existing=existing_path,
+      installer=installer_path,
+      output=output_path,
+      public_key=public_key,
+      url=installer_url,
+      version=version,
+      skip_if_older=skip_if_older,
+   )
+
+   if not wrote:
+      result.skipped_feeds.append (feed_key)
+      return
+
+   store.upload (
+      output_path,
+      feed_key,
+      cache_control="no-store, max-age=0",
+      content_type="application/rss+xml; charset=utf-8",
+   )
+   result.updated_feeds.append (feed_key)
+
+
+def _parse_args (argv: list [str] | None = None) -> argparse.Namespace:
+   """Parse CLI arguments for ``flag_release.py``.
+
+      _parse_args (["--target-env", "prod", "--version", "2.1.3"]).channel -> None
+   """
+   parser = argparse.ArgumentParser ()
+   parser.add_argument ("--bucket", default="katforge-releases")
+   parser.add_argument ("--region", default="us-west-2")
+   parser.add_argument ("--local-store", type=Path, default=None)
+   parser.add_argument ("--target-env", choices=("dev", "qa", "prod"), required=True)
+   parser.add_argument ("--channel", choices=("beta", "stable"), default=None)
+   parser.add_argument ("--version", required=True)
+   parser.add_argument ("--public-key", default=PUBLIC_KEY_DEFAULT)
+   return parser.parse_args (argv)
+
+
+if __name__ == "__main__":
+   try:
+      sys.exit (main ())
+   except (OSError, RuntimeError, ValueError) as error:
+      print (f"flag_release: {error}", file=sys.stderr)
+      sys.exit (1)

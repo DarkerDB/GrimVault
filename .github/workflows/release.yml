@@ -7,13 +7,18 @@ on:
    workflow_dispatch:
       inputs:
          channel:
-            description: Update channel
+            description: Update channel baked into the client
             required: true
-            default: beta
+            default: stable
             type: choice
-            options: [ beta, stable ]
+            options: [ stable, beta ]
          publish:
-            description: Publish to S3 and update the appcast
+            description: Upload the signed installer to S3 (quiet unless flag_update is also enabled)
+            required: true
+            default: false
+            type: boolean
+         flag_update:
+            description: Notify auto-updaters and update the latest download (off = quiet release)
             required: true
             default: false
             type: boolean
@@ -24,7 +29,7 @@ on:
             type: choice
             options: [ dev, qa, prod ]
          version:
-            description: SemVer, for example 2.0.0-rc.1
+            description: SemVer, for example 2.1.3 or 2.1.3-rc.1
             required: false
             type: string
 
@@ -32,11 +37,12 @@ permissions:
    contents: write
 
 concurrency:
-   group: release-grimvault-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.target_env }}
+   group: release-grimvault-${{ github.event_name == 'release' && 'prod' || inputs.target_env }}
    cancel-in-progress: false
 
 env:
    CHANNEL: ${{ github.event_name == 'release' && (github.event.release.prerelease && 'beta' || 'stable') || inputs.channel }}
+   FLAG_UPDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.flag_update == true && 'true' || 'false' }}
    RELEASE_VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version || '0.0.0-dev' }}
    TARGET_ENV: ${{ github.event_name == 'release' && 'prod' || inputs.target_env }}
    VCPKG_COMMIT: 2b65c20fc66eda893aa15a15a453c3cf09500b19
@@ -64,6 +70,10 @@ jobs:
               if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.publish }}' -eq 'true' -and
                   $env:RELEASE_VERSION -eq '0.0.0-dev') {
                  throw 'A version is required when publish is enabled.'
+              }
+              if ('${{ github.event_name }}' -eq 'workflow_dispatch' -and '${{ inputs.flag_update }}' -eq 'true' -and
+                  '${{ inputs.publish }}' -ne 'true') {
+                 throw 'flag_update requires publish to be enabled. To flag an existing quiet release, run the Flag release workflow.'
               }
               if ($env:RELEASE_VERSION -match '-(?:alpha|beta|rc)(?:[.-]\d+)?(?:\+[0-9A-Za-z.-]+)?$' -and
                   $env:CHANNEL -ne 'beta') {
@@ -272,22 +282,39 @@ jobs:
                  prod) prefix='grimvault' ;;
                  *) echo "Unknown target: $TARGET_ENV" >&2; exit 1 ;;
               esac
-              appcast='appcast.xml'
-              if [ "$CHANNEL" = beta ]; then appcast='appcast-beta.xml'; fi
               version="${RELEASE_VERSION#v}"
               echo "S3_PREFIX=$prefix" >> "$GITHUB_ENV"
-              echo "APPCAST=$appcast" >> "$GITHUB_ENV"
               echo "VERSION=$version" >> "$GITHUB_ENV"
 
-         - name: Install appcast dependencies
+         - name: Install release script dependencies
            shell: bash
            run: python3 -m pip install --disable-pip-version-check pynacl==1.5.0
 
-         - name: Test appcast generator
+         - name: Test release scripts
            shell: bash
            run: python3 -m unittest tools/release/test_appcast.py
 
-         - name: Generate signed appcast
+         - name: Upload signed release artifacts
+           env:
+              AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+              AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+              AWS_DEFAULT_REGION: us-west-2
+           shell: bash
+           run: |
+              set -euo pipefail
+              python3 tools/release/publish_release.py \
+                 --bucket katforge-releases \
+                 --region us-west-2 \
+                 --target-env "$TARGET_ENV" \
+                 --channel "$CHANNEL" \
+                 --version "$VERSION" \
+                 --artifacts-dir artifacts
+              if [ "$FLAG_UPDATE" != true ]; then
+                 echo "Quiet release published: appcast feeds and latest download were left untouched."
+              fi
+
+         - name: Flag update in appcast feeds and latest download
+           if: env.FLAG_UPDATE == 'true'
            env:
               APPCAST_ED25519_PRIV: ${{ secrets.APPCAST_ED25519_PRIV }}
               AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
@@ -296,70 +323,13 @@ jobs:
            shell: bash
            run: |
               set -euo pipefail
-              installer=$(find artifacts -maxdepth 1 -name 'GrimVault-Setup-*.exe' -print -quit)
-              test -n "$installer"
-
-              probe_status=0
-              probe_error=$(aws s3api head-object \
+              python3 tools/release/flag_release.py \
                  --bucket katforge-releases \
-                 --key "$S3_PREFIX/$APPCAST" \
-                 --region us-west-2 2>&1 >/dev/null) || probe_status=$?
-
-              if [ "$probe_status" -eq 0 ]; then
-                 aws s3 cp "s3://katforge-releases/$S3_PREFIX/$APPCAST" old-appcast.xml \
-                    --region us-west-2 --no-progress
-              elif printf '%s' "$probe_error" | grep -qE '\(404\)|Not Found|NoSuchKey'; then
-                 echo "No published $S3_PREFIX/$APPCAST; generating the first appcast for this feed."
-              else
-                 printf '%s\n' "$probe_error" >&2
-                 echo "Cannot confirm whether $S3_PREFIX/$APPCAST exists; refusing to publish a truncated feed." >&2
-                 exit 1
-              fi
-
-              python3 tools/release/appcast.py \
+                 --region us-west-2 \
+                 --target-env "$TARGET_ENV" \
                  --channel "$CHANNEL" \
-                 --existing old-appcast.xml \
-                 --installer "$installer" \
-                 --output appcast.xml \
-                 --public-key 'zqNoGIvc3ZHM3bzq59W7hUkseoIODaMd/nsXn42sXRU=' \
-                 --url "https://releases.darkerdb.com/$S3_PREFIX/$VERSION/$(basename "$installer")" \
-                 --version "$VERSION"
-
-         - name: Publish artifacts and feed
-           env:
-              AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-              AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-              AWS_DEFAULT_REGION: us-west-2
-           shell: bash
-           run: |
-              set -euo pipefail
-              aws s3 cp artifacts/ "s3://katforge-releases/$S3_PREFIX/$VERSION/" \
-                 --recursive --no-progress \
-                 --cache-control 'public, max-age=31536000, immutable'
-              aws s3 cp appcast.xml "s3://katforge-releases/$S3_PREFIX/$APPCAST" \
-                 --no-progress \
-                 --cache-control 'no-store, max-age=0' \
-                 --content-type 'application/rss+xml; charset=utf-8'
-
-              if [ "$TARGET_ENV" = prod ] && [ "$CHANNEL" = stable ]; then
-                 installer=$(find artifacts -maxdepth 1 -name 'GrimVault-Setup-*.exe' -print -quit)
-                 checksum="$installer.sha256"
-                 test -n "$installer"
-                 test -f "$checksum"
-                 hash=$(cut -d ' ' -f 1 "$checksum")
-                 printf '%s  GrimVault-Setup.exe\n' "$hash" > latest.sha256
-
-                 aws s3 cp "$installer" \
-                    's3://katforge-releases/grimvault/latest/GrimVault-Setup.exe' \
-                    --no-progress \
-                    --cache-control 'no-store, max-age=0' \
-                    --content-type 'application/vnd.microsoft.portable-executable'
-                 aws s3 cp latest.sha256 \
-                    's3://katforge-releases/grimvault/latest/GrimVault-Setup.exe.sha256' \
-                    --no-progress \
-                    --cache-control 'no-store, max-age=0' \
-                    --content-type 'text/plain; charset=utf-8'
-              fi
+                 --version "$VERSION" \
+                 --public-key 'zqNoGIvc3ZHM3bzq59W7hUkseoIODaMd/nsXn42sXRU='
 
          - name: Attach signed artifacts to GitHub Release
            if: github.event_name == 'release'
