@@ -77,27 +77,20 @@ class ReleaseManifest:
 
    @classmethod
    def from_json (cls, raw: str) -> ReleaseManifest:
-      """Read the required string fields and return a normalized manifest.
+      """Parse and validate a ``release.json`` string into a ``ReleaseManifest``.
 
-      The parser checks the environment, channel and digest format.
-      It lowercases the hexadecimal digest.
-
-      Example input string:
-         {
-            "version": "2.1.3",
-            "target_env": "qa",
-            "channel": "stable",
-            "installer": "GrimVault-Setup-qa-2.1.3.exe",
-            "sha256": "767A6ECEF8816899008584B308FD15EE1D99DC8E3B9835E335DDF26C92C8B077"
-         }
-      The returned ReleaseManifest has these fields:
-         {
-            "version": "2.1.3",
-            "target_env": "qa",
-            "channel": "stable",
-            "installer": "GrimVault-Setup-qa-2.1.3.exe",
-            "sha256": "767a6ecef8816899008584b308fd15ee1d99dc8e3b9835e335ddf26c92c8b077"
-         }
+         ReleaseManifest.from_json (
+            '{"version":"2.1.3","target_env":"prod","channel":"stable",'
+            '"installer":"GrimVault-Setup-prod-2.1.3.exe",'
+            '"sha256":"1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0"}'
+         )
+         -> ReleaseManifest (
+               version="2.1.3",
+               target_env="prod",
+               channel="stable",
+               installer="GrimVault-Setup-prod-2.1.3.exe",
+               sha256="1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0",
+            )
       """
       try:
          data = json.loads (raw)
