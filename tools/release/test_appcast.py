@@ -1068,6 +1068,8 @@ class PublishAndFlagReleaseTest (unittest.TestCase):
             self.publish_quiet (store, stages, "prod", "stable", "2.1.3", b"candidate-2.1.3")
 
             # Case 1: invalid version, wrong channel, or wrong installer in latest/release.json.
+            # Request 2.1.4 (same version as the valid record) so a valid record would
+            # succeed and only the damaged metadata causes rejection.
             latest_json_path = store.root / "grimvault/latest/release.json"
             valid_manifest = json.loads (latest_json_path.read_text (encoding="utf-8"))
             for mutation in (
@@ -1083,7 +1085,7 @@ class PublishAndFlagReleaseTest (unittest.TestCase):
                      flag_release (
                         store=store,
                         target_env="prod",
-                        raw_version="2.1.3",
+                        raw_version="2.1.4",
                         rollout=rollout,
                         public_key=public_key,
                      )
@@ -1112,7 +1114,7 @@ class PublishAndFlagReleaseTest (unittest.TestCase):
                      flag_release (
                         store=store,
                         target_env="prod",
-                        raw_version="2.1.3",
+                        raw_version="2.1.4",
                         rollout=rollout,
                         public_key=public_key,
                      )
@@ -1122,6 +1124,86 @@ class PublishAndFlagReleaseTest (unittest.TestCase):
                os.environ.pop ("APPCAST_ED25519_PRIV", None)
             else:
                os.environ ["APPCAST_ED25519_PRIV"] = old_priv
+
+   def test_damaged_beta_feed_aborts_everyone_before_any_upload_while_website_still_succeeds (self) -> None:
+      bad_beta_feeds = (
+         (
+            "<?xml version='1.0' encoding='utf-8'?>"
+            '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">'
+            "<channel><item><title>GrimVault</title>"
+            "<sparkle:version>n/a</sparkle:version></item></channel></rss>"
+         ),
+         (
+            "<?xml version='1.0' encoding='utf-8'?>"
+            '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">'
+            "<channel><item><title>GrimVault</title></item></channel></rss>"
+         ),
+      )
+
+      for target_env in ("prod", "qa"):
+         for bad_beta in bad_beta_feeds:
+            with self.subTest (target_env=target_env):
+               with tempfile.TemporaryDirectory () as raw_directory:
+                  root = Path (raw_directory)
+                  store = LocalStore (root / "store")
+                  stages = root / "stages"
+                  key = SigningKey.generate ()
+                  public_key = base64.b64encode (bytes (key.verify_key)).decode ("ascii")
+                  old_priv = os.environ.get ("APPCAST_ED25519_PRIV")
+                  os.environ ["APPCAST_ED25519_PRIV"] = base64.b64encode (bytes (key)).decode ("ascii")
+                  prefix = "grimvault" if target_env == "prod" else f"grimvault/{target_env}"
+
+                  try:
+                     self.publish_quiet (store, stages, target_env, "stable", "2.1.2", b"stable-2.1.2")
+                     flag_release (store=store, target_env=target_env, raw_version="2.1.2", public_key=public_key)
+                     self.publish_quiet (store, stages, target_env, "stable", "2.1.4", b"stable-2.1.4")
+
+                     stable_path = store.root / prefix / "appcast.xml"
+                     beta_path = store.root / prefix / "appcast-beta.xml"
+                     beta_path.write_text (bad_beta, encoding="utf-8")
+
+                     stable_before = stable_path.read_bytes ()
+                     beta_before = beta_path.read_bytes ()
+                     latest_before = (
+                        (store.root / "grimvault/latest/GrimVault-Setup.exe").read_bytes ()
+                        if target_env == "prod"
+                        else None
+                     )
+                     store.uploads.clear ()
+
+                     with self.assertRaisesRegex (ValueError, "invalid or missing version"):
+                        flag_release (
+                           store=store,
+                           target_env=target_env,
+                           raw_version="2.1.4",
+                           rollout="everyone",
+                           public_key=public_key,
+                        )
+
+                     self.assertEqual (store.uploads, {})
+                     self.assertEqual (stable_path.read_bytes (), stable_before)
+                     self.assertEqual (beta_path.read_bytes (), beta_before)
+                     if target_env == "prod":
+                        self.assertEqual (
+                           (store.root / "grimvault/latest/GrimVault-Setup.exe").read_bytes (),
+                           latest_before,
+                        )
+                        # Website-only rollout remains independent of the beta feed.
+                        web = flag_release (
+                           store=store,
+                           target_env="prod",
+                           raw_version="2.1.4",
+                           rollout="website",
+                           public_key=public_key,
+                        )
+                        self.assertTrue (web.updated_latest)
+                        self.assertEqual (stable_path.read_bytes (), stable_before)
+                        self.assertEqual (beta_path.read_bytes (), beta_before)
+                  finally:
+                     if old_priv is None:
+                        os.environ.pop ("APPCAST_ED25519_PRIV", None)
+                     else:
+                        os.environ ["APPCAST_ED25519_PRIV"] = old_priv
 
 
 class WorkflowConcurrencyTest (unittest.TestCase):

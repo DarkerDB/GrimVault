@@ -202,34 +202,42 @@ def flag_release (
          sha256=digest,
       )
 
+      prepared_feeds: list [tuple [str, Path]] = []
       if rollout == "everyone":
          primary_feed = "appcast-beta.xml" if effective_channel == "beta" else "appcast.xml"
-         _promote_feed (
-            store=store,
-            work=work,
-            feed_key=f"{prefix}/{primary_feed}",
-            channel_name=effective_channel,
-            installer_path=installer_path,
-            public_key=public_key,
-            installer_url=installer_url,
-            version=version,
-            skip_if_older=False,
-            result=result,
-         )
-
+         feed_targets: list [tuple [str, str, bool]] = [
+            (f"{prefix}/{primary_feed}", effective_channel, False),
+         ]
          if effective_channel == "stable":
-            _promote_feed (
+            feed_targets.append ((f"{prefix}/appcast-beta.xml", "beta", True))
+
+         # Prepare and validate every target feed locally before uploading any
+         # object so a damaged beta feed cannot leave stable already updated.
+         for feed_key, feed_channel, skip_if_older in feed_targets:
+            output_path = _prepare_feed (
                store=store,
                work=work,
-               feed_key=f"{prefix}/appcast-beta.xml",
-               channel_name="beta",
+               feed_key=feed_key,
+               channel_name=feed_channel,
                installer_path=installer_path,
                public_key=public_key,
                installer_url=installer_url,
                version=version,
-               skip_if_older=True,
-               result=result,
+               skip_if_older=skip_if_older,
             )
+            if output_path is None:
+               result.skipped_feeds.append (feed_key)
+            else:
+               prepared_feeds.append ((feed_key, output_path))
+
+      for feed_key, output_path in prepared_feeds:
+         store.upload (
+            output_path,
+            feed_key,
+            cache_control="no-store, max-age=0",
+            content_type="application/rss+xml; charset=utf-8",
+         )
+         result.updated_feeds.append (feed_key)
 
       if can_update_latest:
          latest_manifest_path = work / "latest.release.json"
@@ -351,7 +359,7 @@ def _current_website_floor (*, store: ReleaseStore, work: Path) -> str | None:
    return floor
 
 
-def _promote_feed (
+def _prepare_feed (
    *,
    store: ReleaseStore,
    work: Path,
@@ -362,30 +370,21 @@ def _promote_feed (
    installer_url: str,
    version: str,
    skip_if_older: bool,
-   result: FlagResult,
-) -> None:
-   """Fetch, update, and upload a single appcast feed inside ``store``.
+) -> Path | None:
+   """Download, validate, and render a single signed appcast file locally.
 
-   Mutates ``result`` in place, appending ``feed_key`` to ``updated_feeds`` when
-   the feed is written or to ``skipped_feeds`` when skipped via ``skip_if_older``.
+   Performs no uploads. Returns the rendered XML path under ``work`` when the
+   feed should be uploaded, or ``None`` when skipped via ``skip_if_older``.
 
-      # Before (flagging 2.1.4 stable while beta is at 2.2.0-rc.1):
-      #   result = {
-      #      "version": "2.1.4", "channel": "stable", "rollout": "everyone",
-      #      "installer_url": "https://releases.darkerdb.com/grimvault/2.1.4/GrimVault-Setup-prod-2.1.4.exe",
-      #      "sha256": "cceb56a4083566e9eed0e2c6a36ca352ab6eb951e19347d3358390ee5b2016cc",
-      #      "updated_feeds": ["grimvault/appcast.xml"],
-      #      "skipped_feeds": [], "updated_latest": false
-      #   }
-      _promote_feed (..., feed_key="grimvault/appcast-beta.xml", skip_if_older=True, result=result)
-      # After:
-      #   result = {
-      #      "version": "2.1.4", "channel": "stable", "rollout": "everyone",
-      #      "installer_url": "https://releases.darkerdb.com/grimvault/2.1.4/GrimVault-Setup-prod-2.1.4.exe",
-      #      "sha256": "cceb56a4083566e9eed0e2c6a36ca352ab6eb951e19347d3358390ee5b2016cc",
-      #      "updated_feeds": ["grimvault/appcast.xml"],
-      #      "skipped_feeds": ["grimvault/appcast-beta.xml"], "updated_latest": false
-      #   }
+      # Preparing beta catch-up for 2.1.4 when beta already serves 2.2.0-rc.1:
+      _prepare_feed (..., feed_key="grimvault/appcast-beta.xml",
+                     version="2.1.4", skip_if_older=True)
+      -> None
+
+      # Preparing stable feed for 2.1.4 when stable serves 2.1.2:
+      _prepare_feed (..., feed_key="grimvault/appcast.xml",
+                     version="2.1.4", skip_if_older=False)
+      -> Path ("/tmp/grimvault-flag-.../new_grimvault_appcast.xml")
    """
    safe_name = feed_key.replace ("/", "_")
    existing_path = work / f"old_{safe_name}"
@@ -404,16 +403,9 @@ def _promote_feed (
    )
 
    if not wrote:
-      result.skipped_feeds.append (feed_key)
-      return
+      return None
 
-   store.upload (
-      output_path,
-      feed_key,
-      cache_control="no-store, max-age=0",
-      content_type="application/rss+xml; charset=utf-8",
-   )
-   result.updated_feeds.append (feed_key)
+   return output_path
 
 
 def _parse_args (argv: list [str] | None = None) -> argparse.Namespace:
