@@ -27,7 +27,19 @@ if (unit_sources)
    target_compile_definitions (grimvault_unit_tests PRIVATE
       GRIMVAULT_TEST_MODELS_DIR="${CMAKE_SOURCE_DIR}/models"
       GRIMVAULT_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+      GRIMVAULT_TEST_BUILD_DIR="${CMAKE_BINARY_DIR}"
    )
+
+   if (WIN32)
+      add_custom_command (TARGET grimvault_unit_tests POST_BUILD
+         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                 "${GRIMVAULT_ONNXRUNTIME_RUNTIME}"
+                 "${GRIMVAULT_ONNXRUNTIME_PROVIDERS_RUNTIME}"
+                 "${GRIMVAULT_DIRECTML_RUNTIME}"
+                 "$<TARGET_FILE_DIR:grimvault_unit_tests>"
+         VERBATIM
+      )
+   endif ()
 
    set_target_properties (grimvault_unit_tests PROPERTIES
       CXX_STANDARD 23
@@ -95,6 +107,17 @@ if (GRIMVAULT_BUILD_E2E)
          GRIMVAULT_TEST_MODELS_DIR="${CMAKE_SOURCE_DIR}/models"
          GRIMVAULT_TEST_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
       )
+
+      if (WIN32)
+         add_custom_command (TARGET grimvault_e2e_tests POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${GRIMVAULT_ONNXRUNTIME_RUNTIME}"
+                    "${GRIMVAULT_ONNXRUNTIME_PROVIDERS_RUNTIME}"
+                    "${GRIMVAULT_DIRECTML_RUNTIME}"
+                    "$<TARGET_FILE_DIR:grimvault_e2e_tests>"
+            VERBATIM
+         )
+      endif ()
 
       set_target_properties (grimvault_e2e_tests PROPERTIES
          CXX_STANDARD 23

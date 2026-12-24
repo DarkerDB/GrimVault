@@ -58,8 +58,14 @@ if ($PayloadDirectory) {
 }
 
 $exe = Join-Path $destination 'grimvault.exe'
+$directml = Join-Path $destination 'DirectML.dll'
 $required = @(
    $exe,
+   $directml,
+   (Join-Path $destination 'onnxruntime.dll'),
+   (Join-Path $destination 'onnxruntime_providers_shared.dll'),
+   (Join-Path $destination 'licenses\DirectML.txt'),
+   (Join-Path $destination 'licenses\ONNX-Runtime.txt'),
    (Join-Path $destination 'WinSparkle.dll'),
    (Join-Path $destination 'libcrypto-3-x64.dll'),
    (Join-Path $destination 'libssl-3-x64.dll'),
@@ -76,6 +82,15 @@ foreach ($path in $required) {
    if (-not (Test-Path $path)) {
       throw "Installer omitted required file: $path"
    }
+}
+
+$directmlSignature = Get-AuthenticodeSignature $directml
+if ($directmlSignature.Status -ne 'Valid') {
+   throw "Bundled DirectML.dll does not have a valid signature: $($directmlSignature.StatusMessage)"
+}
+$directmlInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($directml)
+if (-not $directmlInfo.FileVersion -or -not $directmlInfo.FileVersion.StartsWith('1.15.')) {
+   throw "Unexpected bundled DirectML.dll version: '$($directmlInfo.FileVersion)'"
 }
 
 if (-not $PayloadDirectory) {
@@ -122,6 +137,20 @@ $launch = Start-Process -FilePath $exe `
    -WindowStyle Hidden -Wait -PassThru
 if ($launch.ExitCode -ne 0) {
    throw "Installed GrimVault failed to start with exit code $($launch.ExitCode)."
+}
+
+if (-not $PayloadDirectory) {
+   # Exercise an in-place reinstall / update over the existing installation to
+   # verify DirectML.dll and all binaries overwrite cleanly.
+   $reinstall = Start-Process -FilePath $installerPath `
+      -ArgumentList @('/S', "/D=$destination") `
+      -WindowStyle Hidden -Wait -PassThru
+   if ($reinstall.ExitCode -ne 0) {
+      throw "Silent reinstall failed with exit code $($reinstall.ExitCode)."
+   }
+   if (-not (Test-Path $directml)) {
+      throw "Silent reinstall omitted DirectML.dll: $directml"
+   }
 }
 
 if ($PayloadDirectory) {
