@@ -6,6 +6,8 @@ Maintainers publish and enable updates through separate workflow inputs.
 ## Prepare on Windows
 
 `tools/release/prepare-windows.ps1` prepares signed artifacts locally.
+Install NSIS (`makensis`) and `signtool`.
+Supply signing credentials through the environment.
 It takes `-Version`, `-Stage`, `-Channel` and the full `-SourceRevision`.
 It validates the staged payload. Run the installer on a clean test machine.
 The script leaves publication to the release workflow.
