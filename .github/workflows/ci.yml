@@ -44,9 +44,9 @@ jobs:
 
          - uses: ilammy/msvc-dev-cmd@v1
 
-         - name: Install Ninja
+         - name: Install build tools
            shell: pwsh
-           run: choco install ninja -y --no-progress
+           run: choco install ninja nsis -y --no-progress
 
          - name: Install Qt
            uses: jurplel/install-qt-action@48d3ad6db93f3627c8ee7a0454bc6f3744f7e730
@@ -118,3 +118,69 @@ jobs:
                  -ArgumentList '/silent', '/install' -Wait -PassThru
               if ($webview.ExitCode -ne 0) { throw "WebView2 install failed: $($webview.ExitCode)" }
               ctest --test-dir $build --output-on-failure
+
+         - name: Package and verify unsigned installer
+           shell: pwsh
+           run: |
+              $build = 'build/windows-msvc-test'
+              $packageDir = 'V:\package-test'
+              $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+              $qtBin = Join-Path $env:QT_ROOT_DIR 'bin'
+              $opencvBin = Join-Path (Split-Path $env:OpenCV_DIR -Parent) 'bin'
+              $vcpkgBin = Join-Path $build 'vcpkg_installed\x64-windows\bin'
+              $env:PATH = "$nsis;$qtBin;$opencvBin;$vcpkgBin;$env:PATH"
+
+              New-Item -ItemType Directory -Force $packageDir | Out-Null
+              cpack --config "$build/CPackConfig.cmake" -B $packageDir -G NSIS
+              $packageExitCode = $LASTEXITCODE
+              if ($packageExitCode -ne 0) {
+                 Get-ChildItem $packageDir -Filter NSISOutput.log -Recurse -ErrorAction SilentlyContinue |
+                    ForEach-Object { Get-Content $_.FullName }
+                 exit $packageExitCode
+              }
+
+              $installer = Get-ChildItem "$packageDir/GrimVault-Setup-*.exe" |
+                 Select-Object -First 1
+              if (-not $installer) { throw 'CPack did not produce an unsigned installer.' }
+
+              $builtExe = Join-Path $build 'grimvault.exe'
+
+              # Guard test 1: refuse non-GitHub-hosted runner environments.
+              $savedRunnerEnv = $env:RUNNER_ENVIRONMENT
+              $env:RUNNER_ENVIRONMENT = 'local'
+              try {
+                 $guardOut = & pwsh -NoProfile -File tools\release\test-installer.ps1 `
+                    -Installer $installer.FullName -BuiltExecutable $builtExe 2>&1
+                 if ($LASTEXITCODE -eq 0 -or ($guardOut -join "`n") -notmatch 'Requires a disposable GitHub-hosted runner') {
+                    throw "Expected non-hosted refusal; exit=$LASTEXITCODE output=$($guardOut -join "`n")"
+                 }
+              } finally {
+                 $env:RUNNER_ENVIRONMENT = $savedRunnerEnv
+              }
+
+              # Guard test 2: refuse and preserve pre-existing Documents\GrimVault sentinel.
+              $docsGrimVault = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)) 'GrimVault'
+              $sentinel = Join-Path $docsGrimVault 'preexisting-sentinel.txt'
+              New-Item -ItemType Directory -Force $docsGrimVault | Out-Null
+              Set-Content -LiteralPath $sentinel -Value 'do-not-delete' -Encoding ascii
+              try {
+                 $sentinelOut = & pwsh -NoProfile -File tools\release\test-installer.ps1 `
+                    -Installer $installer.FullName -BuiltExecutable $builtExe 2>&1
+                 if ($LASTEXITCODE -eq 0 -or ($sentinelOut -join "`n") -notmatch 'Pre-existing GrimVault state found') {
+                    throw "Expected pre-existing state refusal; exit=$LASTEXITCODE output=$($sentinelOut -join "`n")"
+                 }
+                 if (-not (Test-Path $sentinel) -or (Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'do-not-delete') {
+                    throw 'Pre-existing Documents\GrimVault sentinel was altered or deleted.'
+                 }
+              } finally {
+                 Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+                 if ((Test-Path $docsGrimVault) -and @(Get-ChildItem -LiteralPath $docsGrimVault -Force).Count -eq 0) {
+                    Remove-Item -LiteralPath $docsGrimVault -Force -ErrorAction SilentlyContinue
+                 }
+              }
+
+              # Reset native $LASTEXITCODE left at 1 by the expected refusal checks above.
+              $global:LASTEXITCODE = 0
+              tools\release\test-installer.ps1 `
+                 -Installer $installer.FullName `
+                 -BuiltExecutable $builtExe
