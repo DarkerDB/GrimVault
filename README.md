@@ -34,4 +34,4 @@ A result of `1` means the first version is newer.
 - [Run tests](docs/testing.md)
 - [OCR models](docs/models.md)
 - [Prepare and publish releases](docs/releases.md)
-- [Flag an update](docs/update-feeds.md)
+- [Promote a release](docs/update-feeds.md)

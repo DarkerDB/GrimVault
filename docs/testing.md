@@ -21,10 +21,10 @@ ctest --preset integration
 ctest --preset e2e
 ```
 
-The release scripts have their own Python tests using temporary files.
+The release tests use temporary files and require Python and Bash on `PATH`.
 
 ```bash
-python -m pip install pynacl==1.5.0
+python -m pip install pynacl==1.5.0 pyyaml==6.0.2
 python -m unittest tools/release/test_appcast.py
 ```
 
