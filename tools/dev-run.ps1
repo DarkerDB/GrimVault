@@ -4,7 +4,7 @@
    no updates, resources pulled from the repo).
 
 .PARAMETER Preset
-   CMake preset (default: windows-msvc-debug).
+   CMake preset (default: windows-msvc-test, which builds RelWithDebInfo).
 
 .PARAMETER Build
    Force a clean reconfigure before building.
