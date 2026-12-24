@@ -8,15 +8,19 @@ import re
 
 
 def verify_checksum (installer: Path, checksum_file: Path) -> str:
-   """Verify ``installer`` against a ``<sha256>  <filename>`` file and return the hash.
+   """Verify the installer against a UTF-8 checksum file and return lowercase hex.
 
-   Raises ``ValueError`` when the checksum file is missing, malformed, names a
-   different file, or does not match the installer bytes.
+   The file contains a SHA-256 digest and basename separated by whitespace.
+   A missing checksum file, bad format, wrong basename or mismatch raises
+   ``ValueError``. Reading a missing installer raises ``FileNotFoundError``.
 
-      verify_checksum (
-         Path ("GrimVault-Setup-prod-2.1.3.exe"),
-         Path ("GrimVault-Setup-prod-2.1.3.exe.sha256"),
-      ) -> "1d83e34d9790566e5fb343b127afe9ae4c4dec71787c6472b9bb103e7cc71ad0"
+   Example file contents:
+      {
+         "demo.exe": "real-bytes",
+         "demo.exe.sha256": "767A6ECEF8816899008584B308FD15EE1D99DC8E3B9835E335DDF26C92C8B077\\tdemo.exe\\n"
+      }
+      verify_checksum (Path ("demo.exe"), Path ("demo.exe.sha256"))
+      -> "767a6ecef8816899008584b308fd15ee1d99dc8e3b9835e335ddf26c92c8b077"
    """
    if not checksum_file.is_file ():
       raise ValueError (f"checksum file does not exist: {checksum_file}")
