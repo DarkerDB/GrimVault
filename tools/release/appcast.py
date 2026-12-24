@@ -57,6 +57,21 @@ def highest_version (channel: ET.Element) -> str | None:
    return best
 
 
+def read_feed_highest_version (path: Path) -> str | None:
+   """Read an existing appcast XML file and return its highest advertised version.
+
+   Returns ``None`` if ``path`` does not exist or has no items.
+
+      read_feed_highest_version (Path ("appcast-2.1.2.xml")) -> "2.1.2"
+      read_feed_highest_version (Path ("missing.xml"))       -> None
+   """
+   if not path.is_file ():
+      return None
+
+   _, channel = _load_document (path)
+   return highest_version (channel)
+
+
 def update_feed (
    *,
    channel_name: str,

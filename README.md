@@ -68,35 +68,51 @@ locally, without publishing it.
 
 - Signing credentials come from the `releases` vault, through the environment.
 - `.github/workflows/release.yml` builds and publishes; `publish=true` needs
-  approval, and releases are **quiet by default** (`flag_update=false`).
+  approval, and releases default to **link-only** (`rollout: link-only`).
 
-### Quiet release (default)
+Releases move through up to three stages using the exact same signed installer:
 
-A quiet release builds an ordinary `stable` client (reading `appcast.xml`) and
-uploads the signed installer, checksum, and `release.json` manifest write-once
-to its own versioned URL without changing any update feed or the website's
-`latest` download. Installed clients are not notified, testers who install the
-quiet build will not be downgraded, and re-publishing an already-used version
-fails rather than overwriting published files. If a quiet upload is interrupted
-before `release.json` is written, that version cannot be retried or flagged;
-publish a new version instead.
+### 1. Link only (default)
+
+Uploads the signed `stable` installer, `.sha256`, and `release.json` manifest
+write-once to its own versioned URL without changing the website `latest`
+download or either auto-update feed. Use this to test a build before players
+get it. Re-publishing an already-used version fails; if an upload is
+interrupted before `release.json` is written, publish a new version instead.
 
 1. Run **Actions -> Release** (`workflow_dispatch`) with:
    - `version`: e.g. `2.1.3`
    - `target_env`: `prod` (or `qa`)
    - `channel`: `stable`
    - `publish`: `true`
-   - `flag_update`: `false` (default)
+   - `rollout`: `link-only` (default)
 2. Share the direct download URL printed by the job:
    `https://releases.darkerdb.com/grimvault/<version>/GrimVault-Setup-prod-<version>.exe`
 
-### Flagging a quiet release for auto-updaters
+### 2. Website only (new downloads, no auto-update prompt)
 
-Once a quiet release proves good, flag the exact already-published installer
-without rebuilding or re-signing it:
+Updates `grimvault/latest/GrimVault-Setup.exe` (with `.sha256` and
+`latest/release.json`) from the already-signed `prod` `stable` installer so
+new downloads receive it, while leaving both `appcast.xml` and
+`appcast-beta.xml` untouched. Existing installations are not prompted, and
+clients installed from the website will never be downgraded and will pick up
+the next flagged version normally. Moving the website to an older version than
+it already serves is refused.
 
-1. Run **Actions -> Flag release** (`.github/workflows/flag-release.yml`) with
-   the same `version` and `target_env`.
+1. Run **Actions -> Flag release** (`.github/workflows/flag-release.yml`) with:
+   - `version`: e.g. `2.1.3`
+   - `target_env`: `prod`
+   - `rollout`: `website` (default)
+
+### 3. Everyone (website + auto-update feeds)
+
+Promotes the exact already-signed installer to the website and auto-update
+feeds (works whether or not step 2 ran first):
+
+1. Run **Actions -> Flag release** (`.github/workflows/flag-release.yml`) with:
+   - `version`: e.g. `2.1.3`
+   - `target_env`: `prod` (or `qa`)
+   - `rollout`: `everyone`
 2. The workflow reads the baked channel from `<version>/release.json`, verifies
    the published `.exe` against both `.sha256` and `release.json`, updates the
    matching channel feed (`appcast.xml` for `stable`, advancing
@@ -104,7 +120,7 @@ without rebuilding or re-signing it:
    stable release), and updates `grimvault/latest/GrimVault-Setup.exe` for
    `prod` + `stable`.
 
-To build, publish, and flag in one run, set both `publish=true` and
-`flag_update=true` in **Release**. Release and Flag release share a per-target
-concurrency group so promotions cannot race, and feed updates fail closed rather
-than offering an older version.
+To build, publish, and promote in one run, set `publish=true` and
+`rollout=website` or `rollout=everyone` in **Release**. Release and Flag
+release share a per-target concurrency group so promotions cannot race, and
+both website and feed updates fail closed rather than offering an older version.

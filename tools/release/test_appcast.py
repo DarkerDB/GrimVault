@@ -714,7 +714,250 @@ class PublishAndFlagReleaseTest (unittest.TestCase):
             text=True,
          )
          self.assertEqual (flg.returncode, 0, flg.stderr)
-         self.assertIn ("flagged GrimVault 2.1.3 (stable", flg.stdout)
+         self.assertIn ("promoted GrimVault 2.1.3 (stable, everyone", flg.stdout)
+         self.assertEqual (
+            self.read_feed_versions (store_dir / "grimvault/appcast.xml"),
+            ["2.1.3"],
+         )
+
+   def test_website_only_updates_latest_without_touching_feeds_then_everyone_succeeds (self) -> None:
+      with tempfile.TemporaryDirectory () as raw_directory:
+         root = Path (raw_directory)
+         store = LocalStore (root / "store")
+         stages = root / "stages"
+         key = SigningKey.generate ()
+         public_key = base64.b64encode (bytes (key.verify_key)).decode ("ascii")
+         old_priv = os.environ.get ("APPCAST_ED25519_PRIV")
+         os.environ ["APPCAST_ED25519_PRIV"] = base64.b64encode (bytes (key)).decode ("ascii")
+
+         try:
+            # Start with live-like state: 2.1.1 on beta, 2.1.2 on stable + latest.
+            self.publish_quiet (store, stages, "prod", "beta", "2.1.1", b"beta-2.1.1")
+            flag_release (store=store, target_env="prod", raw_version="2.1.1", public_key=public_key)
+            self.publish_quiet (store, stages, "prod", "stable", "2.1.2", b"stable-2.1.2")
+            flag_release (store=store, target_env="prod", raw_version="2.1.2", public_key=public_key)
+
+            stable_before = (store.root / "grimvault/appcast.xml").read_bytes ()
+            beta_before = (store.root / "grimvault/appcast-beta.xml").read_bytes ()
+
+            # Stage 1 (link-only): publish 2.1.3 quietly.
+            payload_213 = b"signed-website-2.1.3-bytes"
+            sha_213 = self.publish_quiet (store, stages, "prod", "stable", "2.1.3", payload_213)
+            store.uploads.clear ()
+
+            # Stage 2 (website only): updates latest/ without touching either appcast.
+            web_result = flag_release (
+               store=store,
+               target_env="prod",
+               raw_version="2.1.3",
+               rollout="website",
+               public_key=public_key,
+            )
+            self.assertEqual (web_result.rollout, "website")
+            self.assertEqual (web_result.updated_feeds, [])
+            self.assertEqual (web_result.skipped_feeds, [])
+            self.assertTrue (web_result.updated_latest)
+            self.assertNotIn ("grimvault/appcast.xml", store.uploads)
+            self.assertNotIn ("grimvault/appcast-beta.xml", store.uploads)
+            self.assertEqual ((store.root / "grimvault/appcast.xml").read_bytes (), stable_before)
+            self.assertEqual ((store.root / "grimvault/appcast-beta.xml").read_bytes (), beta_before)
+            self.assertEqual (
+               (store.root / "grimvault/latest/GrimVault-Setup.exe").read_bytes (),
+               payload_213,
+            )
+            self.assertEqual (
+               (store.root / "grimvault/latest/GrimVault-Setup.exe.sha256").read_text (encoding="utf-8"),
+               f"{sha_213}  GrimVault-Setup.exe\n",
+            )
+            self.assertTrue ((store.root / "grimvault/latest/release.json").is_file ())
+
+            # Stage 3 (everyone): succeeds cleanly after the website-only step.
+            all_result = flag_release (
+               store=store,
+               target_env="prod",
+               raw_version="2.1.3",
+               rollout="everyone",
+               public_key=public_key,
+            )
+            self.assertEqual (all_result.rollout, "everyone")
+            self.assertEqual (
+               all_result.updated_feeds,
+               ["grimvault/appcast.xml", "grimvault/appcast-beta.xml"],
+            )
+            self.assertTrue (all_result.updated_latest)
+            self.assertEqual (
+               self.read_feed_versions (store.root / "grimvault/appcast.xml"),
+               ["2.1.3", "2.1.2"],
+            )
+            self.assertEqual (
+               self.read_feed_versions (store.root / "grimvault/appcast-beta.xml"),
+               ["2.1.3", "2.1.2", "2.1.1"],
+            )
+         finally:
+            if old_priv is None:
+               os.environ.pop ("APPCAST_ED25519_PRIV", None)
+            else:
+               os.environ ["APPCAST_ED25519_PRIV"] = old_priv
+
+   def test_website_downgrade_refused_from_latest_manifest_and_legacy_appcast (self) -> None:
+      with tempfile.TemporaryDirectory () as raw_directory:
+         root = Path (raw_directory)
+         store = LocalStore (root / "store")
+         stages = root / "stages"
+         key = SigningKey.generate ()
+         public_key = base64.b64encode (bytes (key.verify_key)).decode ("ascii")
+         old_priv = os.environ.get ("APPCAST_ED25519_PRIV")
+         os.environ ["APPCAST_ED25519_PRIV"] = base64.b64encode (bytes (key)).decode ("ascii")
+
+         try:
+            # Legacy store: appcast.xml is at 2.1.2, latest/release.json does not exist yet.
+            self.publish_quiet (store, stages, "prod", "stable", "2.1.2", b"stable-2.1.2")
+            flag_release (store=store, target_env="prod", raw_version="2.1.2", public_key=public_key)
+            (store.root / "grimvault/latest/release.json").unlink ()
+
+            self.publish_quiet (store, stages, "prod", "stable", "2.1.1", b"older-2.1.1")
+            store.uploads.clear ()
+            with self.assertRaisesRegex (ValueError, "refusing to move website download to 2.1.1"):
+               flag_release (
+                  store=store,
+                  target_env="prod",
+                  raw_version="2.1.1",
+                  rollout="website",
+                  public_key=public_key,
+               )
+            self.assertEqual (store.uploads, {})
+            self.assertEqual (
+               (store.root / "grimvault/latest/GrimVault-Setup.exe").read_bytes (),
+               b"stable-2.1.2",
+            )
+
+            # Website moves to 2.1.4 while appcast stays at 2.1.2; 2.1.3 must be refused
+            # for both website-only and everyone rollouts without touching feeds or latest.
+            self.publish_quiet (store, stages, "prod", "stable", "2.1.4", b"website-2.1.4")
+            flag_release (
+               store=store,
+               target_env="prod",
+               raw_version="2.1.4",
+               rollout="website",
+               public_key=public_key,
+            )
+            self.publish_quiet (store, stages, "prod", "stable", "2.1.3", b"older-2.1.3")
+            store.uploads.clear ()
+
+            for rollout in ("website", "everyone"):
+               with self.assertRaisesRegex (ValueError, "refusing to move website download to 2.1.3"):
+                  flag_release (
+                     store=store,
+                     target_env="prod",
+                     raw_version="2.1.3",
+                     rollout=rollout,
+                     public_key=public_key,
+                  )
+            self.assertEqual (store.uploads, {})
+            self.assertEqual (
+               self.read_feed_versions (store.root / "grimvault/appcast.xml"),
+               ["2.1.2"],
+            )
+            self.assertEqual (
+               (store.root / "grimvault/latest/GrimVault-Setup.exe").read_bytes (),
+               b"website-2.1.4",
+            )
+         finally:
+            if old_priv is None:
+               os.environ.pop ("APPCAST_ED25519_PRIV", None)
+            else:
+               os.environ ["APPCAST_ED25519_PRIV"] = old_priv
+
+   def test_website_only_rejects_beta_and_non_prod_builds (self) -> None:
+      with tempfile.TemporaryDirectory () as raw_directory:
+         root = Path (raw_directory)
+         store = LocalStore (root / "store")
+         stages = root / "stages"
+
+         self.publish_quiet (store, stages, "prod", "beta", "2.1.3", b"beta-2.1.3")
+         self.publish_quiet (store, stages, "qa", "stable", "2.1.3", b"qa-2.1.3")
+         store.uploads.clear ()
+
+         with self.assertRaisesRegex (ValueError, "website-only rollout only applies to prod stable"):
+            flag_release (
+               store=store,
+               target_env="prod",
+               raw_version="2.1.3",
+               rollout="website",
+            )
+
+         with self.assertRaisesRegex (ValueError, "website-only rollout only applies to prod stable"):
+            flag_release (
+               store=store,
+               target_env="qa",
+               raw_version="2.1.3",
+               rollout="website",
+            )
+
+         self.assertEqual (store.uploads, {})
+         self.assertFalse ((store.root / "grimvault/latest/GrimVault-Setup.exe").exists ())
+
+   def test_cli_website_then_everyone_end_to_end (self) -> None:
+      with tempfile.TemporaryDirectory () as raw_directory:
+         root = Path (raw_directory)
+         store_dir = root / "store"
+         stages = root / "stages"
+         staged, _ = self.stage_artifacts (stages, "prod", "2.1.3", b"cli-staged-2.1.3")
+         key = SigningKey.generate ()
+         public_key = base64.b64encode (bytes (key.verify_key)).decode ("ascii")
+         env = os.environ.copy ()
+         env ["APPCAST_ED25519_PRIV"] = base64.b64encode (bytes (key)).decode ("ascii")
+
+         pub = subprocess.run (
+            [
+               sys.executable, str (PUBLISH_SCRIPT),
+               "--local-store", str (store_dir),
+               "--artifacts-dir", str (staged),
+               "--target-env", "prod",
+               "--channel", "stable",
+               "--version", "2.1.3",
+            ],
+            capture_output=True,
+            check=False,
+            env=env,
+            text=True,
+         )
+         self.assertEqual (pub.returncode, 0, pub.stderr)
+
+         web = subprocess.run (
+            [
+               sys.executable, str (FLAG_SCRIPT),
+               "--local-store", str (store_dir),
+               "--target-env", "prod",
+               "--rollout", "website",
+               "--version", "2.1.3",
+               "--public-key", public_key,
+            ],
+            capture_output=True,
+            check=False,
+            env=env,
+            text=True,
+         )
+         self.assertEqual (web.returncode, 0, web.stderr)
+         self.assertIn ("appcast feeds left untouched", web.stdout)
+         self.assertFalse ((store_dir / "grimvault/appcast.xml").exists ())
+         self.assertTrue ((store_dir / "grimvault/latest/GrimVault-Setup.exe").is_file ())
+
+         everyone = subprocess.run (
+            [
+               sys.executable, str (FLAG_SCRIPT),
+               "--local-store", str (store_dir),
+               "--target-env", "prod",
+               "--rollout", "everyone",
+               "--version", "2.1.3",
+               "--public-key", public_key,
+            ],
+            capture_output=True,
+            check=False,
+            env=env,
+            text=True,
+         )
+         self.assertEqual (everyone.returncode, 0, everyone.stderr)
          self.assertEqual (
             self.read_feed_versions (store_dir / "grimvault/appcast.xml"),
             ["2.1.3"],
@@ -751,6 +994,15 @@ class WorkflowConcurrencyTest (unittest.TestCase):
          flag_group,
          "release-grimvault-${{ inputs.target_env }}",
       )
+
+   def test_workflows_expose_consistent_rollout_choices_and_safe_defaults (self) -> None:
+      release_text = (REPO_ROOT / ".github/workflows/release.yml").read_text (encoding="utf-8")
+      flag_text = (REPO_ROOT / ".github/workflows/flag-release.yml").read_text (encoding="utf-8")
+
+      self.assertIn ("default: link-only", release_text)
+      self.assertIn ("options: [ link-only, website, everyone ]", release_text)
+      self.assertIn ("default: website", flag_text)
+      self.assertIn ("options: [ website, everyone ]", flag_text)
 
 
 if __name__ == "__main__":
