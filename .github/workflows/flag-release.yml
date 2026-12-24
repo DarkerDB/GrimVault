@@ -15,7 +15,7 @@ on:
             type: choice
             options: [ dev, qa, prod ]
          rollout:
-            description: Who gets this version (website = latest download only; everyone = latest + auto-update feeds)
+            description: Who gets this version (website updates grimvault/latest/ only and requires prod + stable; choose everyone for QA or beta feeds)
             required: true
             default: website
             type: choice
@@ -41,7 +41,7 @@ jobs:
 
          - name: Install release script dependencies
            shell: bash
-           run: python3 -m pip install --disable-pip-version-check pynacl==1.5.0
+           run: python3 -m pip install --disable-pip-version-check pynacl==1.5.0 pyyaml==6.0.2
 
          - name: Test release scripts
            shell: bash

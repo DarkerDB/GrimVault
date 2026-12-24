@@ -89,8 +89,12 @@ def flag_release (
      ``appcast-beta.xml`` when flagging ``stable`` if beta is older) and
      updates ``grimvault/latest/`` for ``prod`` + ``stable``.
 
-   Refuses any downgrade on either the website download or the target feed
-   before writing any object.
+   Refuses any downgrade or damaged version record on either ``grimvault/latest/``
+   or the target feed before writing any object. When updating ``grimvault/latest/``,
+   writes ``grimvault/latest/release.json`` first to reserve the new minimum
+   version before replacing ``GrimVault-Setup.exe`` and ``.sha256``; if a later
+   upload is interrupted, older versions are refused and retrying the same
+   version completes the update.
 
       flag_release (
          store=LocalStore (Path ("/tmp/store")),
@@ -120,6 +124,12 @@ def flag_release (
 
    if rollout not in ROLLOUT_CHOICES:
       raise ValueError (f"unknown rollout target: {rollout}")
+
+   if rollout == "website" and target_env != "prod":
+      raise ValueError (
+         f"website-only rollout only applies to prod stable releases "
+         f"(got target_env={target_env}; choose rollout everyone for {target_env} feeds)"
+      )
 
    installer_name = f"GrimVault-Setup-{target_env}-{version}.exe"
    installer_key = f"{prefix}/{version}/{installer_name}"
@@ -159,7 +169,8 @@ def flag_release (
       if effective_channel == "stable" and is_prerelease (version):
          raise ValueError (f"prerelease version {version} cannot ship on the stable channel")
 
-      if rollout == "website" and (target_env != "prod" or effective_channel != "stable"):
+      can_update_latest = target_env == "prod" and effective_channel == "stable"
+      if rollout == "website" and not can_update_latest:
          raise ValueError (
             f"website-only rollout only applies to prod stable releases "
             f"(got target_env={target_env}, channel={effective_channel})"
@@ -175,8 +186,7 @@ def flag_release (
             f"{digest} != {manifest.sha256}"
          )
 
-      updates_latest = target_env == "prod" and effective_channel == "stable"
-      if updates_latest:
+      if can_update_latest:
          website_floor = _current_website_floor (store=store, work=work)
          if website_floor is not None and compare_versions (version, website_floor) < 0:
             raise ValueError (
@@ -221,12 +231,21 @@ def flag_release (
                result=result,
             )
 
-      if updates_latest:
-         latest_sha_path = work / "latest.sha256"
-         latest_sha_path.write_text (f"{digest}  GrimVault-Setup.exe\n", encoding="utf-8")
+      if can_update_latest:
          latest_manifest_path = work / "latest.release.json"
          latest_manifest_path.write_text (manifest.to_json (), encoding="utf-8")
+         latest_sha_path = work / "latest.sha256"
+         latest_sha_path.write_text (f"{digest}  GrimVault-Setup.exe\n", encoding="utf-8")
 
+         # Reserve the new minimum website version before exposing the new
+         # executable so an interrupted upload cannot be downgraded by an
+         # older rollout and can be finished by retrying the same version.
+         store.upload (
+            latest_manifest_path,
+            "grimvault/latest/release.json",
+            cache_control="no-store, max-age=0",
+            content_type="application/json; charset=utf-8",
+         )
          store.upload (
             installer_path,
             "grimvault/latest/GrimVault-Setup.exe",
@@ -238,12 +257,6 @@ def flag_release (
             "grimvault/latest/GrimVault-Setup.exe.sha256",
             cache_control="no-store, max-age=0",
             content_type="text/plain; charset=utf-8",
-         )
-         store.upload (
-            latest_manifest_path,
-            "grimvault/latest/release.json",
-            cache_control="no-store, max-age=0",
-            content_type="application/json; charset=utf-8",
          )
          result.updated_latest = True
 
@@ -290,12 +303,13 @@ def main (argv: list [str] | None = None) -> int:
 
 
 def _current_website_floor (*, store: ReleaseStore, work: Path) -> str | None:
-   """Return the highest version currently served by ``grimvault/latest/``.
+   """Return the highest version currently served or reserved by ``grimvault/latest/``.
 
-   Checks both ``grimvault/latest/release.json`` (written by every website or
-   everyone rollout) and ``grimvault/appcast.xml`` (legacy lower bound for
-   releases published before ``latest/release.json`` existed), returning the
-   higher of the two or ``None`` on a brand-new store.
+   Checks both ``grimvault/latest/release.json`` (written first by every
+   website or everyone rollout) and ``grimvault/appcast.xml`` (legacy lower
+   bound for releases published before ``latest/release.json`` existed),
+   returning the higher of the two or ``None`` on a brand-new store. Raises
+   ``ValueError`` if either existing record is damaged or inconsistent.
 
       # When latest/release.json is at 2.1.3 and appcast.xml is still at 2.1.2:
       _current_website_floor (store=store, work=work) -> "2.1.3"
@@ -310,6 +324,18 @@ def _current_website_floor (*, store: ReleaseStore, work: Path) -> str | None:
       latest_manifest = ReleaseManifest.from_json (
          latest_manifest_path.read_text (encoding="utf-8")
       )
+      expected_installer = f"GrimVault-Setup-prod-{latest_manifest.version}.exe"
+      if (
+         latest_manifest.target_env != "prod"
+         or latest_manifest.channel != "stable"
+         or latest_manifest.installer != expected_installer
+      ):
+         raise ValueError (
+            f"invalid grimvault/latest/release.json metadata: "
+            f"target_env={latest_manifest.target_env}, "
+            f"channel={latest_manifest.channel}, "
+            f"installer={latest_manifest.installer}"
+         )
       candidates.append (latest_manifest.version)
 
    stable_feed_path = work / "current_stable_appcast.xml"
@@ -402,7 +428,7 @@ def _parse_args (argv: list [str] | None = None) -> argparse.Namespace:
    parser.add_argument ("--local-store", type=Path, default=None)
    parser.add_argument ("--target-env", choices=("dev", "qa", "prod"), required=True)
    parser.add_argument ("--channel", choices=("beta", "stable"), default=None)
-   parser.add_argument ("--rollout", choices=ROLLOUT_CHOICES, default="everyone")
+   parser.add_argument ("--rollout", choices=ROLLOUT_CHOICES, required=True)
    parser.add_argument ("--version", required=True)
    parser.add_argument ("--public-key", default=PUBLIC_KEY_DEFAULT)
    return parser.parse_args (argv)

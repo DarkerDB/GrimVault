@@ -42,6 +42,10 @@ RELEASE_HOST = "releases.darkerdb.com"
 def highest_version (channel: ET.Element) -> str | None:
    """Return the highest ``sparkle:version`` present in an appcast ``<channel>``.
 
+   Validates every item's version (after enclosure fallback) against ``VERSION``
+   and raises ``ValueError`` if any existing item has a missing or invalid
+   version string.
+
       highest_version (<channel with items 2.1.1, 2.1.2>) -> "2.1.2"
       highest_version (<empty channel>)                   -> None
    """
@@ -49,8 +53,8 @@ def highest_version (channel: ET.Element) -> str | None:
 
    for item in channel.findall ("item"):
       found = _item_version (item)
-      if not found:
-         continue
+      if not found or not VERSION.fullmatch (found):
+         raise ValueError (f"invalid or missing version in existing appcast item: {found!r}")
       if best is None or compare_versions (found, best) > 0:
          best = found
 

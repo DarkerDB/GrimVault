@@ -97,7 +97,8 @@ new downloads receive it, while leaving both `appcast.xml` and
 `appcast-beta.xml` untouched. Existing installations are not prompted, and
 clients installed from the website will never be downgraded and will pick up
 the next flagged version normally. Moving the website to an older version than
-it already serves is refused.
+it already serves is refused; `latest/release.json` is written first to reserve
+the version, so if an upload is interrupted, re-run the same version to finish.
 
 1. Run **Actions -> Flag release** (`.github/workflows/flag-release.yml`) with:
    - `version`: e.g. `2.1.3`
