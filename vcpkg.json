@@ -16,7 +16,6 @@
       "spdlog",
       { "name": "sqlite3", "features": [ "fts5", "json1" ] },
       "sqlitecpp",
-      "stb",
       "webview2",
       "wil",
       "winsparkle"

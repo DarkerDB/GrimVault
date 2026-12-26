@@ -6,8 +6,8 @@ Each fixture is a PNG that resembles a Dark and Darker tooltip: a centered
 parchment-colored panel with the item name in white, a thin border, and
 basic stat lines. Real game fixtures (recorded from actual gameplay) should
 replace these once we have curated captures — but synthetic frames are
-enough to exercise the WGC-FakeStrategy round-trip and to validate that
-the YOLO tooltip detector finds *something* per (resolution × mode) cell.
+enough to validate that the YOLO tooltip detector finds *something* per
+(resolution × mode) cell.
 
 Usage:
    python3 tools/gen-fixtures/main.py --out tests/fixtures

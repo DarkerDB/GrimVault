@@ -149,8 +149,6 @@ target_link_libraries (gv_capture
       User32
       Shcore
 )
-find_path (STB_INCLUDE_DIR stb_image.h REQUIRED)
-target_include_directories (gv_capture PRIVATE "${STB_INCLUDE_DIR}")
 
 grimvault_add_module (vision)
 target_link_libraries (gv_vision PUBLIC
