@@ -26,7 +26,7 @@ public:
    virtual core::Result<Frame> capture_monitor (void* monitor) = 0;
 
    // Stable name (e.g. "wgc.borderless", "wgc.bordered", "dxgi.duplication",
-   // "gdi.bitblt", "fake"). Used by Diagnostics + the probe selector.
+   // "gdi.bitblt"). Used by Diagnostics + the probe selector.
    virtual std::string_view name () const noexcept = 0;
 
    // Human-readable explanation of why this strategy is in use (e.g.
